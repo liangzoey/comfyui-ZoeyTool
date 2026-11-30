@@ -226,6 +226,76 @@ class ZoeyMiniMaxH3TiledSampler:
         return ({"samples": samples}, info)
 
 
+def _as_image(img):
+    """VAE.decode 结果统一成 ComfyUI 的 IMAGE 契约 [T,H,W,C]（5D 时把 batch 折进 T）。"""
+    if img.ndim == 5:
+        img = img.reshape(-1, *img.shape[-3:])
+    return img
+
+
+def decode_streamed(vae, z, blocks_per_seg=2):
+    """H3 视频 latent 的因果分段解码，逐段写进同一个 CPU 输出。
+
+    H3 latent 时序阶梯：头部 2 个 latent ↔ 5 像素帧，之后每 5 个 latent ↔ 17 帧。
+    每段带 1 块+头部的预热上下文解码，丢弃预热区只保留新帧，峰值显存 = 单段
+    解码 + 输出本身，整段 4K 像素帧不再一次性进内存。
+    非 H3 阶梯形状 / 非因果解码器 / 单 latent 出图解码器时返回 None，由调用方
+    回退整段解码。帧数校验不通过也返回 None。
+    """
+    fsm = getattr(vae, "first_stage_model", None)
+    if fsm is None or getattr(fsm, "noncausal", False) or getattr(fsm, "still_frame", None) is not None:
+        return None
+    if z.ndim != 5 or int(z.shape[2]) < 2 or (int(z.shape[2]) - 2) % 5:
+        return None
+
+    kb = (int(z.shape[2]) - 2) // 5
+    if kb <= 0:
+        return _as_image(vae.decode(z)).to(device="cpu", dtype=torch.float32)
+
+    segs = []
+    b = 0
+    while b < kb:
+        m = min(blocks_per_seg, kb - b)
+        segs.append((b, m))
+        b += m
+
+    expect = 5 + 17 * kb
+    out = None
+    out_dtype = torch.float32
+    kept = 0
+    for b, m in segs:
+        # 多解码 1 块作尾部上下文，再丢掉：内部 VAE 分块的末 4 帧会与下一块混合，
+        # 截断在块边界上会让这 4 帧和整段解码对不上。
+        m_dec = m + 1 if b + m < kb else m
+        if b == 0:
+            zin = z[:, :, :2 + 5 * m_dec]
+            drop = 0
+            take = 5 + 17 * m
+        else:
+            zin = z[:, :, 5 * (b - 1):2 + 5 * (b + m_dec)]
+            drop = 22  # 1 块 + 头部的因果预热，丢弃
+            take = 17 * m
+        px = _as_image(vae.decode(zin))
+        if drop:
+            px = px[drop:]
+        px = px[:take]
+        if out is None:
+            hp, wp = int(px.shape[1]), int(px.shape[2])
+            need32 = expect * hp * wp * 3 * 4
+            if need32 > 12 << 30:
+                out_dtype = torch.float16
+                print(f"[Zoey H3] 流式解码：输出 {need32 / (1 << 30):.1f}GB 放不下 float32，"
+                      f"改用 float16 存储（{need32 / (2 << 30):.1f}GB）")
+            out = []
+        out.append(px.to(device="cpu", dtype=out_dtype))
+        kept += int(px.shape[0])
+
+    if kept != expect:
+        print(f"[Zoey H3] 流式解码帧数 {kept} != 预期 {expect}，回退整段解码")
+        return None
+    return torch.cat(out, dim=0)
+
+
 NODE_CLASS_MAPPINGS = {
     "ZoeyMiniMaxH3TiledSampler": ZoeyMiniMaxH3TiledSampler,
 }

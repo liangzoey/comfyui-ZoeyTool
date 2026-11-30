@@ -132,8 +132,9 @@ app.registerExtension({
                     name.style.cssText = "font-size:10px;color:#aaa;flex:none;overflow:hidden;text-overflow:ellipsis;max-width:72px;";
 
                     const eye = document.createElement("span");
-                    eye.textContent = l.visible ? "👁" : " ";
-                    eye.style.cssText = `font-size:11px;cursor:pointer;padding:0 3px;color:${l.visible ? "#aaa" : "#444"};flex:none;`;
+                    eye.textContent = l.visible ? "👁" : "⊘";
+                    eye.title = l.visible ? "隐藏图层" : "显示图层";
+                    eye.style.cssText = `font-size:11px;cursor:pointer;padding:0 3px;display:inline-block;width:14px;text-align:center;color:${l.visible ? "#aaa" : "#e57373"};flex:none;`;
 
                     const opSlider = document.createElement("input");
                     opSlider.type = "range";

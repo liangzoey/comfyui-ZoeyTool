@@ -3,6 +3,7 @@
 Zoey Qwen2.1 视频超清修复（一体化）
 节点内部加载 UNET / LoRA / CLIP / VAE（含 Qwen2.1 KV cache），逐帧跑编辑式超清重建。
 可选「远景小脸优化」：检测小脸 → 截取放大 → 参考图引导重建 → 缩回原位贴回。
+可选「仅修复面部」：跳过整帧重绘，只对人脸做局部重建，背景保持原样，速度接近只跑人脸。
 
 为什么必须逐帧：comfy_extras 的 TextEncodeQwenImage21 只取 batch 的第 0 帧（image[:1]），
 整批喂进去只有第一帧有效；参考条件逐帧不同，数据流层没法批量，所以循环放在节点内部，
@@ -119,6 +120,7 @@ class ZoeyQwen21VideoRestore:
     结构由参考图锁定，逐帧之间无几何漂移；denoise=1 为原全重绘，<1 走 img2img 更保结构。
     scale 控制输出分辨率 = 输入帧尺寸 × 倍数，扩散直接在大尺寸上采样（不是放大低清结果）。
     小脸优化：crop（放大后）当 image_1 保姿态，上传参考图当 image_2 出细节，贴回坐标全整数、零偏移。
+    仅修复面部：跳过整帧采样，只跑上面这套人脸局部重建，背景原样保留。
     """
 
     @classmethod
@@ -152,7 +154,7 @@ class ZoeyQwen21VideoRestore:
                 "face_enhance": ("BOOLEAN", {"default": False, "label_on": "开", "label_off": "关"}),
                 "face_model": (folder_paths.get_filename_list("ultralytics"),),
                 "face_max_size": ("INT", {"default": 128, "min": 8, "max": 2048, "step": 8,
-                                          "tooltip": "检测框长边小于此值才算小脸，才会送去重建"}),
+                                          "tooltip": "检测框长边小于此值才算小脸，才会送去重建（仅修复面部模式下不生效）"}),
                 "face_count": ("INT", {"default": 1, "min": 0, "max": 32, "step": 1,
                                        "tooltip": "每帧最多处理几张脸。命中多张小脸时按面积从大到小排序，只取前 N 张（优先离镜头最近、最大那张）。0 = 不限，全部处理"}),
                 "face_padding": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
@@ -166,6 +168,12 @@ class ZoeyQwen21VideoRestore:
                 "face_conf": ("FLOAT", {"default": 0.5, "min": 0.05, "max": 0.95, "step": 0.05, "advanced": True}),
                 "face_feather": ("INT", {"default": 8, "min": 0, "max": 128, "step": 1, "advanced": True,
                                          "tooltip": "贴回时的羽化边像素，0 为硬贴"}),
+                # 新增控件必须放最后：ComfyUI 按位置恢复旧工作流的控件值，插在中间会把後面全部错位
+                "face_only": ("BOOLEAN", {"default": False, "advanced": True,
+                                          "label_on": "仅修复面部", "label_off": "关",
+                                          "tooltip": "开启后跳过整帧重绘，只检测人脸并局部重建贴回，背景保持原样。"
+                                                     "此模式不按 face_max_size 筛选（检测到的脸都会重建），face_count 仍限制每帧数量；"
+                                                     "scale 只做普通插值放大，不跑扩散。"}),
             },
             "optional": {
                 "face_ref": ("IMAGE",),
@@ -178,20 +186,24 @@ class ZoeyQwen21VideoRestore:
     CATEGORY = "Zoey Tool/视频处理"
     DESCRIPTION = ("逐帧 Qwen-Image-2.1 超清修复，可选小脸优化。\n"
                    "小脸：「检测框长边 < face_max_size」的才算；命中多张时按面积从大到小排序，"
-                   "face_count 只取前 N 张（即优先最近、最大的脸），0 为不限。")
+                   "face_count 只取前 N 张（即优先最近、最大的脸），0 为不限。\n"
+                   "仅修复面部（face_only）：跳过整帧重绘，只重建人脸并贴回，背景保持原样；"
+                   "此模式不按 face_max_size 筛选，检测到的脸都会处理，仍受 face_count 限制数量。")
 
-    def _enhance_faces(self, img, ctx):
-        """就地把小脸重建后贴回 img（坐标全整数，零偏移）。"""
+    def _enhance_faces(self, img, ctx, only_small=True):
+        """就地把人脸重建后贴回 img（坐标全整数，零偏移）。only_small=False 时不按尺寸筛选。"""
         comfy_nodes = ctx["comfy_nodes"]
         boxes = _detect_faces(ctx["face_model"], img, ctx["face_conf"])
         H, W = img.shape[1], img.shape[2]
         ref = ctx["face_ref"]
 
-        # 只留小脸，按面积从大到小排，再按人数上限截断
+        # 按面积从大到小排，再按人数上限截断
         small = []
         for x1, y1, x2, y2 in boxes:
             bw, bh = x2 - x1, y2 - y1
-            if bw <= 0 or bh <= 0 or max(bw, bh) >= ctx["face_max_size"]:
+            if bw <= 0 or bh <= 0:
+                continue
+            if only_small and max(bw, bh) >= ctx["face_max_size"]:
                 continue
             small.append((bw * bh, x1, y1, x2, y2))
         small.sort(key=lambda t: t[0], reverse=True)
@@ -233,6 +245,9 @@ class ZoeyQwen21VideoRestore:
                 {"samples": ctx["vae"].encode(up)}, denoise=ctx["face_denoise"],
             )
             dec = ctx["vae"].decode(result["samples"])
+            # Qwen Image 2.1 VAE 解出来是 RGBA，裁片是 RGB，混合前先丢掉 alpha
+            if dec.shape[-1] != crop.shape[-1]:
+                dec = dec[..., :crop.shape[-1]]
             if dec.shape[1:3] != (ch, cw):
                 dec = comfy.utils.common_upscale(
                     dec.movedim(-1, 1), cw, ch, "lanczos", "disabled").movedim(1, -1)
@@ -249,11 +264,23 @@ class ZoeyQwen21VideoRestore:
                 cache_device, cache_dtype, images, prompt, negative_prompt, resolution,
                 seed, steps, cfg, sampler_name, scheduler, denoise, scale,
                 face_enhance, face_model, face_max_size, face_count, face_padding, face_work_size,
-                face_denoise, face_prompt, face_conf, face_feather, face_ref=None):
+                face_denoise, face_prompt, face_conf, face_feather, face_only=False, face_ref=None):
         import nodes as comfy_nodes  # common_ksampler
 
         model, clip, vae = _get_stack(unet_name, weight_dtype, lora_name, strength_model,
                                       cache_device, cache_dtype, clip_name, vae_name)
+
+        face_ctx = {
+            "comfy_nodes": comfy_nodes, "model": model, "clip": clip, "vae": vae,
+            "face_model": face_model, "face_ref": face_ref, "face_conf": face_conf,
+            "face_max_size": face_max_size, "face_count": face_count,
+            "face_padding": face_padding,
+            "face_work_size": face_work_size, "face_denoise": face_denoise,
+            "face_prompt": face_prompt or prompt, "face_feather": face_feather,
+            "negative_prompt": negative_prompt, "resolution": resolution,
+            "seed": seed, "steps": steps, "cfg": cfg,
+            "sampler_name": sampler_name, "scheduler": scheduler,
+        }
 
         total = images.shape[0]
         pbar = comfy.utils.ProgressBar(total)
@@ -264,6 +291,21 @@ class ZoeyQwen21VideoRestore:
 
             frame = images[i:i + 1]
             tgt_h, tgt_w = frame.shape[1], frame.shape[2]
+
+            if face_only:
+                # 整帧不跑扩散：背景保持原样（scale 只做插值放大），只重建检测到的人脸
+                if scale != 1.0:
+                    tgt_w = max(16, int(round(tgt_w * scale)))
+                    tgt_h = max(16, int(round(tgt_h * scale)))
+                    base = comfy.utils.common_upscale(
+                        frame.movedim(-1, 1), tgt_w, tgt_h, "lanczos", "disabled"
+                    ).movedim(1, -1)
+                else:
+                    base = frame.clone()
+                self._enhance_faces(base, face_ctx, only_small=False)
+                out_frames.append(base)
+                pbar.update(1)
+                continue
 
             encoded = TextEncodeQwenImage21.execute(
                 clip=clip, prompt=prompt, negative_prompt=negative_prompt,
@@ -296,17 +338,7 @@ class ZoeyQwen21VideoRestore:
                 ).movedim(1, -1)
 
             if face_enhance:
-                self._enhance_faces(decoded, {
-                    "comfy_nodes": comfy_nodes, "model": model, "clip": clip, "vae": vae,
-                    "face_model": face_model, "face_ref": face_ref, "face_conf": face_conf,
-                    "face_max_size": face_max_size, "face_count": face_count,
-                    "face_padding": face_padding,
-                    "face_work_size": face_work_size, "face_denoise": face_denoise,
-                    "face_prompt": face_prompt or prompt, "face_feather": face_feather,
-                    "negative_prompt": negative_prompt, "resolution": resolution,
-                    "seed": seed, "steps": steps, "cfg": cfg,
-                    "sampler_name": sampler_name, "scheduler": scheduler,
-                })
+                self._enhance_faces(decoded, face_ctx, only_small=True)
 
             out_frames.append(decoded)
 

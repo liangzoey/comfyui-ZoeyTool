@@ -376,25 +376,6 @@ div.zoey-mode-holder {
   --comfy-widget-max-height: 0px;
   display: none;
 }
-/* 遮罩替换设置：折叠开关行（仅在遮罩替换模式显示，展开后显示节点末尾的 replace_* 参数） */
-.zoey-replace-toggle {
-  flex: 0 0 auto;
-  margin: 4px 6px 2px;
-  padding: 3px 8px;
-  font-size: 11px;
-  color: #8fd0a8;
-  background: rgba(80, 200, 130, .06);
-  border: 1px solid rgba(80, 200, 130, .25);
-  border-radius: 4px;
-  cursor: pointer;
-  user-select: none;
-  transition: all .15s ease;
-}
-.zoey-replace-toggle:hover {
-  background: rgba(80, 200, 130, .14);
-  border-color: #8fd0a8;
-  color: #c8f0d8;
-}
 /* ── 3D 白模导演台（默认折叠，点标题展开大舞台） ── */
 .zoey-layout {
   --comfy-widget-height: 54px;
@@ -1644,13 +1625,12 @@ function caretTexts(el) {
 }
 
 // ---- 创建 contenteditable prompt 控件（含下方预览条，合并为一个控件） ----
-const MODE_OPTIONS = ["参考", "T2V", "I2V", "自动", "遮罩替换"];
+const MODE_OPTIONS = ["参考", "T2V", "I2V", "自动"];
 const MODE_HINTS = {
   "参考": "参考转视频：用 @P1/@V1/@A1 引用素材",
   "T2V": "纯文生视频（忽略参考素材）",
   "I2V": "图生视频：第一张已连接参考图作首帧；≥2 张时最后一张作尾帧",
   "自动": "自动：有视频/音频→参考；单图→I2V；多图→参考；无素材→T2V",
-  "遮罩替换": "源视频接 replace_video，SAM3 自动分割跟踪出遮罩，遮罩内换成参考角色（参考图接 ref_image_0，@P1 引用）",
 };
 
 // 参考图用途标注（官方手册：参考图必须标注用途，否则保主体不保背景）
@@ -1773,101 +1753,6 @@ function buildModeBar(node) {
   return bar;
 }
 
-// ---- 遮罩替换设置：折叠开关（只在遮罩替换模式显示；展开后显示节点末尾的 replace_* 参数） ----
-const REPLACE_WIDGET_NAMES = [
-  "replace_sam3_model", "replace_seg_prompt", "replace_detect_threshold",
-  "replace_max_objects", "replace_object_indices", "replace_detect_interval",
-  "replace_mask_grow", "replace_mask_feather", "replace_invert_mask",
-  "replace_preserve_audio", "replace_denoise", "replace_lock_background",
-];
-const REPLACE_WIDGET_LABELS = {
-  replace_sam3_model: "SAM3 模型",
-  replace_seg_prompt: "分割词",
-  replace_detect_threshold: "检测阈值",
-  replace_max_objects: "最多目标",
-  replace_object_indices: "目标编号",
-  replace_detect_interval: "检测间隔",
-  replace_mask_grow: "遮罩外扩",
-  replace_mask_feather: "遮罩羽化",
-  replace_invert_mask: "遮罩反选",
-  replace_preserve_audio: "保留原音",
-  replace_denoise: "重绘强度",
-  replace_lock_background: "追加场景约束",
-};
-
-function setupReplacePanel(node, container) {
-  const row = document.createElement("div");
-  row.className = "zoey-replace-toggle";
-  row.style.display = "none";
-  row.title = "展开/收起遮罩替换参数";
-  container.appendChild(row);
-
-  let open = false;
-  const widgets = () => REPLACE_WIDGET_NAMES
-    .map((n) => node.widgets?.find((w) => w.name === n))
-    .filter(Boolean);
-
-  const hide = (w) => {
-    if (!w.__zoeyOrigComputeSize) w.__zoeyOrigComputeSize = w.computeSize;
-    w.hidden = true;
-    w.computeSize = () => [0, -4];
-    if (w.element) w.element.style.display = "none";
-    if (w.inputEl && w.inputEl !== w.element) w.inputEl.style.display = "none";
-  };
-  const show = (w) => {
-    w.hidden = false;
-    if (w.__zoeyOrigComputeSize) w.computeSize = w.__zoeyOrigComputeSize;
-    else delete w.computeSize;
-    if (w.element) w.element.style.display = "";
-    if (w.inputEl && w.inputEl !== w.element) w.inputEl.style.display = "";
-  };
-
-  const apply = (resize = false) => {
-    for (const w of widgets()) (open ? show : hide)(w);
-    row.textContent = open ? "🧬 遮罩替换设置 ▾" : "🧬 遮罩替换设置 ▸";
-    if (resize) {
-      try {
-        // 只在用户点开/收起时改高度，避免加载时把节点拉到几千像素
-        // 宽度保持原样：computeSize() 的宽度会按最长控件名重算
-        const size = node.computeSize?.();
-        if (size) node.setSize([node.size?.[0] ?? size[0], size[1]]);
-      } catch (e) {
-        console.error("[Zoey MiniMax H3] replace panel resize:", e);
-      }
-    }
-    app.graph?.setDirtyCanvas(true, true);
-  };
-
-  row.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    open = !open;
-    apply(true);
-  });
-
-  const labelWidgets = () => {
-    for (const n of REPLACE_WIDGET_NAMES) {
-      const w = node.widgets?.find((x) => x.name === n);
-      if (w && REPLACE_WIDGET_LABELS[n]) w.label = REPLACE_WIDGET_LABELS[n];
-    }
-  };
-
-  node._zoeyReplacePanel = {
-    setVisible(visible) {
-      labelWidgets();
-      row.style.display = visible ? "" : "none";
-      if (!visible) open = false;
-      apply();
-    },
-  };
-  // 参数控件比 prompt 晚创建：延迟到控件就绪后再按当前模式收起
-  setTimeout(() => {
-    labelWidgets();
-    const modeW = node.widgets?.find((w) => w.name === "mode");
-    node._zoeyReplacePanel?.setVisible(modeW?.value === "遮罩替换");
-  }, 0);
-}
-
 function createPromptEditor(node, name, inputData) {
   const container = document.createElement("div");
   container.className = "zoey-prompt-container";
@@ -1901,14 +1786,6 @@ function createPromptEditor(node, name, inputData) {
   previewMeta.className = "zoey-preview-meta";
   previewMeta.style.display = "none";
   container.append(previewRow, previewBox, previewMeta);
-
-  // 遮罩替换参数常显：参数在 prompt 之后创建，延迟一次统一改中文标签
-  setTimeout(() => {
-    for (const n of REPLACE_WIDGET_NAMES) {
-      const w = node.widgets?.find((x) => x.name === n);
-      if (w && REPLACE_WIDGET_LABELS[n]) w.label = REPLACE_WIDGET_LABELS[n];
-    }
-  }, 0);
 
   function updatePreview() {
     if (previewBox.style.display === "none") return;
@@ -2155,7 +2032,6 @@ function createModeWidget(node, name, inputData) {
         const m = MODE_OPTIONS.includes(v) ? v : MODE_OPTIONS[0];
         current = m;
         if (node._zoeyModeBar) node._zoeyModeBar.setActive(m);
-        node._zoeyReplacePanel?.setVisible(m === "遮罩替换");
         node._zoeyDirector?.composePreview?.();
       },
     },
@@ -2165,7 +2041,6 @@ function createModeWidget(node, name, inputData) {
   addWidget(node, widget);
   node._zoeyModeWidget = widget;
   if (node._zoeyModeBar) node._zoeyModeBar.setActive(current);
-  node._zoeyReplacePanel?.setVisible(current === "遮罩替换");
   return widget;
 }
 
@@ -4883,18 +4758,7 @@ const WIDGET_LABELS = {
   "director_mode": "导演台",
   "dialogue_convert": "引号转对白",
   "mode": "模式",
-  "replace_sam3_model": "SAM3 模型",
-  "replace_seg_prompt": "分割词",
-  "replace_detect_threshold": "检测阈值",
-  "replace_max_objects": "最多目标",
-  "replace_object_indices": "目标编号",
-  "replace_detect_interval": "检测间隔",
-  "replace_mask_grow": "遮罩外扩",
-  "replace_mask_feather": "遮罩羽化",
-  "replace_invert_mask": "遮罩反选",
-  "replace_preserve_audio": "保留原音",
-  "replace_denoise": "重绘强度",
-  "replace_lock_background": "追加场景约束",
+  "streamed_decode": "流式解码",
 };
 function relabelWidget(node, inputName, widget) {
   if (!widget || node?.comfyClass !== NODE_TYPE) return widget;
@@ -5071,7 +4935,8 @@ const ZOEY_PROMPT_BOX_H = 64;
 function zoeySegToggle(node) {
   const seg = node.widgets?.find((w) => w.name === "long_segments");
   if (!seg) return false;
-  const showN = Math.max(0, (parseInt(seg.value, 10) || 1) - 1);
+  const auto = node.widgets?.find((w) => w.name === "auto_segment");
+  const showN = auto?.value ? 0 : Math.max(0, (parseInt(seg.value, 10) || 1) - 1);
   let any = false;
   for (let i = 1; i <= ZOEY_PROMPT_SLOTS; i++) {
     const w = node.widgets?.find((x) => x.name === `prompt_${i}`);
@@ -5100,15 +4965,17 @@ function zoeySegSetup(node) {
     setTimeout(() => { try { zoeySegSetup(node); } catch (e) {} }, 100);
     return;
   }
-  const seg = node.widgets?.find((w) => w.name === "long_segments");
-  if (seg && !seg._zoeySegHooked) {
-    const prev = seg.callback;
-    seg.callback = function (val, canvas, nd) {
-      try { prev?.call(this, val, canvas, nd); } catch (e) {}
-      try { zoeySegToggle(node); } catch (e) {}
-      return undefined;
-    };
-    seg._zoeySegHooked = true;
+  for (const name of ["long_segments", "auto_segment"]) {
+    const w = node.widgets?.find((x) => x.name === name);
+    if (w && !w._zoeySegHooked) {
+      const prev = w.callback;
+      w.callback = function (val, canvas, nd) {
+        try { prev?.call(this, val, canvas, nd); } catch (e) {}
+        try { zoeySegToggle(node); } catch (e) {}
+        return undefined;
+      };
+      w._zoeySegHooked = true;
+    }
   }
 }
 

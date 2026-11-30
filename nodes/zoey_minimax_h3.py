@@ -12,6 +12,8 @@ import os
 import re
 
 from .zoey_minimax_h3_tags import build_declaration, count_refs, expand_at_tags
+from .zoey_h3_facerefine import detector_names as _face_detector_names
+from .zoey_h3_facerefine import refine_frames as _refine_frames
 
 try:
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo, MiniMaxH3ImageToVideo
@@ -50,18 +52,6 @@ def _vae_names():
     """VAE 文件列表（复用官方 VAELoader 的分类，含 video_taes / pixel_space）。"""
     import nodes
     return nodes.VAELoader.vae_list(nodes.VAELoader)
-
-
-def _sam3_choices():
-    import folder_paths
-    files = folder_paths.get_filename_list("checkpoints")
-    hits = [f for f in files if "sam3" in f.lower()]
-    return hits or files or [_NONE]
-
-
-def _sam3_default():
-    hits = [f for f in _sam3_choices() if f != _NONE]
-    return hits[0] if hits else _NONE
 
 
 def _load_unet(unet_name):
@@ -129,6 +119,47 @@ def _parse_loras(loras_json):
     return out
 
 
+def _save_rescue_latent(samples):
+    """解码失败时把采样结果原样落盘，供 LoadLatent + VAE Decode 恢复，免去重采样。"""
+    import time
+    import folder_paths
+    import comfy.utils
+    path = os.path.join(folder_paths.get_output_directory(),
+                        f"zoey_h3_rescue_{time.strftime('%Y%m%d_%H%M%S')}.latent")
+    data = {}
+    if getattr(samples, "is_nested", False):
+        parts = samples.unbind()
+        data["samples"] = parts[0].detach().cpu()
+        if len(parts) > 1:
+            data["audio_samples"] = parts[1].detach().cpu()
+    else:
+        data["samples"] = samples.detach().cpu()
+    comfy.utils.save_torch_file(data, path)
+    return path
+
+
+def _decode_av_output(vae, audio_vae, samples, streamed=True):
+    """H3 AV latent 解码：视频优先走因果分段流式解码，音频整段解码；失败时保留 latent。"""
+    import nodes as _n
+    video_z = samples.unbind()[0] if getattr(samples, "is_nested", False) else samples
+    try:
+        frames = None
+        if streamed:
+            from .zoey_h3_tiled import decode_streamed
+            frames = decode_streamed(vae, video_z)
+        if frames is None:
+            frames = _n.VAEDecode().decode(vae, {"samples": video_z})[0]
+        audio = None
+        if audio_vae is not None:
+            from comfy_extras.nodes_audio import VAEDecodeAudio
+            audio = VAEDecodeAudio().decode(audio_vae, {"samples": samples})[0]
+    except Exception as e:
+        path = _save_rescue_latent(samples)
+        raise RuntimeError(f"输出解码失败：{e}；latent 已保存到 {path}，"
+                           f"移到 input 目录后用 LoadLatent → VAE Decode 可直接恢复") from e
+    return frames, audio
+
+
 def _parse_director_shots(director_shots, prompt):
     """解析分镜 JSON；空则退回单镜头 prompt。返回 shots: [{prompt,duration,...}]。"""
     data = None
@@ -184,6 +215,109 @@ def _segment_shots(shots, segment_mode, segment_size, hard_max=15.0):
     if cur["shots"]:
         segs.append(cur)
     return segs
+
+
+# 开头参考项目声明行（@P1 / <Picture 1> / 参考图…），自动拆分时要复制到每段
+_REF_LINE_RE = re.compile(
+    r"@[PVAL]\d+|<(?:Picture|Video|Audio)\s*\d+>|原样复用|"
+    r"参考(?:图|素材|视频|音频|人物|场景|风格|物品)|人物参考")
+# 显式分镜标记：CUT 1: / SHOT 2 / 镜头3 / 分镜4 / 0-5s：
+_CUT_MARK_RE = re.compile(
+    r"(?m)^[ \t]*(?:(?:CUT|SHOT)[ \t]*[0-9]+[ \t]*[:：.、]?[ \t]*|"
+    r"(?:镜头|分镜|第[0-9一二三四五六七八九十]+镜)[ \t]*[:：.、]?[ \t]*|"
+    r"[0-9]+(?:\.[0-9]+)?[ \t]*(?:-|~|–|—)[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*s(?:ec)?[ \t]*[:：]?[ \t]*)")
+
+
+def _split_ref_block(text):
+    """切出提示词开头的参考项目声明行；返回 (声明块, 正文)。"""
+    lines = (text or "").splitlines()
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    ref_lines = []
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s or not _REF_LINE_RE.search(s):
+            break
+        ref_lines.append(s)
+        i += 1
+    return "\n".join(ref_lines), "\n".join(lines[i:]).strip()
+
+
+def _split_unit_once(unit):
+    """把一个文本单元拆成更小的单元（句→逗号→行→硬切）；拆不动返回原样。"""
+    u = (unit or "").strip()
+    for pat in (r"(?<=[。！？!?；;…])", r"(?<=[，,、])"):
+        parts = [p.strip() for p in re.split(pat, u) if p.strip()]
+        if len(parts) > 1:
+            return parts
+    parts = [p.strip() for p in u.splitlines() if p.strip()]
+    if len(parts) > 1:
+        return parts
+    if len(u) >= 12:
+        mid = len(u) // 2
+        sp = u.rfind(" ", 0, mid)
+        cut = sp if sp > 0 else mid
+        return [u[:cut].strip(), u[cut:].strip()]
+    return [u]
+
+
+def _group_units(units, n):
+    """把单元按顺序贪心合并成 n 组，长度尽量均衡。"""
+    units = [u for u in units if u.strip()]
+    while units and len(units) < n:
+        idx = max(range(len(units)), key=lambda k: len(units[k]))
+        parts = _split_unit_once(units[idx])
+        if len(parts) <= 1:
+            break
+        units[idx:idx + 1] = parts
+    if not units:
+        return []
+    groups, acc, gi = [[] for _ in range(n)], 0, 0
+    total = sum(len(u) for u in units)
+    for u in units:
+        groups[gi].append(u.strip())
+        acc += len(u)
+        if gi < n - 1 and acc >= total * (gi + 1) / n:
+            gi += 1
+    return ["".join(g) for g in groups if g]
+
+
+def _split_by_markers(body):
+    """按 CUT/镜头/时间段标记切分；不足两段返回空。"""
+    marks = list(_CUT_MARK_RE.finditer(body))
+    if len(marks) < 2:
+        return []
+    pieces = []
+    for k, m in enumerate(marks):
+        start = m.end()
+        end = marks[k + 1].start() if k + 1 < len(marks) else len(body)
+        seg = body[start:end].strip()
+        if seg:
+            pieces.append(seg)
+    return pieces
+
+
+def _split_prompt_segments(prompt, n):
+    """把一整段提示词均分成 n 段；开头参考项目声明自动复制到每段。"""
+    text = (prompt or "").strip()
+    n = max(1, int(n or 1))
+    if n == 1 or not text:
+        return [text]
+    ref_block, body = _split_ref_block(text)
+    body = body.strip()
+    if not body:
+        return [ref_block] * n
+    pieces = _split_by_markers(body)
+    if len(pieces) < 2:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+        pieces = paras if len(paras) > 1 else [body]
+    pieces = _group_units(pieces, n)
+    if not pieces:
+        return [text]
+    if ref_block:
+        return [ref_block + "\n" + p for p in pieces]
+    return pieces
 
 
 _IMAGE_SLOTS = 9
@@ -797,6 +931,166 @@ def _inject_library(ref_images, ref_audios, img_order, aud_order, entries):
             raise ValueError(f"素材库音频加载失败：{e.get('audio_file') if kind == 'voice' else e.get('file')}（{err}）") from err
 
 
+def _apply_char_swap(ref_images, ref_videos, ref_video_audios, port_video, port_image, port_audio):
+    """把换角素材并入参考字典；返回 (swap_line, length_override, cs_img, cs_vid, cs_aud)。
+
+    专用口没接时退回第一段已连接参考视频 + 第一张参考图；两者都没有时抛错。
+    """
+    swap_line = ""
+    length_override = None
+    cs_img = cs_vid = cs_aud = 0
+
+    def _pick_slot(getter, n):
+        used = [i for i in range(n) if getter(i) is not None]
+        free = [i for i in range(n) if i not in used]
+        if not free:
+            return None
+        higher = [i for i in free if not used or i > max(used)]
+        return min(higher) if higher else free[0]
+
+    img_key = vid_key = None
+    if port_image is not None:
+        img_slot = _pick_slot(lambda i: ref_images.get(f"ref_image_{i}"), _IMAGE_SLOTS)
+        if img_slot is None:
+            raise ValueError("参考图槽位已满，无法插入换角图")
+        img_key = f"ref_image_{img_slot}"
+        ref_images[img_key] = port_image
+        cs_img = 1
+    if port_video is not None:
+        vid_slot = _pick_slot(lambda i: ref_videos.get(f"ref_video_{i}"), _VIDEO_SLOTS)
+        if vid_slot is None:
+            raise ValueError("参考视频槽位已满，无法插入换角视频")
+        vid_key = f"ref_video_{vid_slot}"
+        ref_videos[vid_key] = port_video
+        cs_vid = 1
+
+    present_imgs = [k for k, v in ref_images.items() if v is not None]
+    present_vids = [k for k, v in ref_videos.items() if v is not None]
+    if img_key is None and present_imgs:
+        img_key = present_imgs[0]
+    if vid_key is None and present_vids:
+        vid_key = present_vids[0]
+    if img_key is None or vid_key is None:
+        raise ValueError("角色替换已开启：请连接 cs_video（源视频）和 cs_image（角色图）"
+                         "（或至少接好一段参考视频和一张参考图）")
+
+    suffix = vid_key.rsplit("_", 1)[-1]
+    sound_key = "ref_video_audio_" + suffix
+    if port_audio is not None:
+        if ref_video_audios.get(sound_key) is None:
+            cs_aud = 1
+        ref_video_audios[sound_key] = port_audio
+
+    # 标签编号按官方呈现顺序（图片在前→视频在后；视频音轨标签排在该视频前）
+    present_imgs = [k for k, v in ref_images.items() if v is not None]
+    present_vids = [k for k, v in ref_videos.items() if v is not None]
+    vid_index = present_vids.index(vid_key)
+    pic_num = present_imgs.index(img_key) + 1
+    vid_num = vid_index + 1
+    aud_num = 1 + sum(
+        1 for k in present_vids[:vid_index]
+        if ref_video_audios.get("ref_video_audio_" + k.rsplit("_", 1)[-1]) is not None)
+
+    swap_line = (f"视频编辑任务：把 <Video {vid_num}> 中的人物角色替换成 <Picture {pic_num}> 中的人物，"
+                 f"保持 <Video {vid_num}> 原有的人物动作、表情、构图、机位与镜头运动、背景完全不变；"
+                 f"人物口型与 <Video {vid_num}> 同步，画面真实自然，无闪跳、无身份漂移、无换装。")
+    if ref_video_audios.get(sound_key) is not None:
+        swap_line += f" 台词语音沿用 <Audio {aud_num}>。"
+    else:
+        swap_line += f" 保留 <Video {vid_num}> 原有台词语音。"
+
+    n_len = min(int(ref_videos[vid_key].shape[0]), 362)  # H3 训练区间上限 ~15s
+    while n_len % 17 != 5:
+        n_len -= 1
+    if n_len < 5:
+        raise ValueError("角色替换的源视频太短（不足 5 帧）")
+    length_override = n_len
+    return swap_line, length_override, cs_img, cs_vid, cs_aud
+
+
+def _qwen_options():
+    """Qwen 写词的模型/投影器/技能下拉选项（直接扫 models/LLM/Qwen3.8）。"""
+    import folder_paths
+    model_dir = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8")
+    try:
+        files = sorted(f for f in os.listdir(model_dir) if f.lower().endswith(".gguf"))
+    except OSError:
+        files = []
+    models = [f for f in files if "mmproj" not in f.lower()]
+    projectors = [f for f in files if "mmproj" in f.lower()]
+    skills = ["auto"]
+    try:
+        from ComfyUI_Qwen_H3_Prompt.skills import get_skill_names
+        skills += list(get_skill_names())
+    except Exception:
+        pass
+    return (models or ["none"]), (projectors or ["none"]), skills
+
+
+def _qwen_model_fallback(chosen):
+    """挑选一个备用 GGUF（优先 Q4）—— 用于跳过损坏的量化文件。"""
+    import folder_paths
+    model_dir = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8")
+    try:
+        files = [f for f in os.listdir(model_dir)
+                 if f.lower().endswith(".gguf") and "mmproj" not in f.lower()]
+    except OSError:
+        return None
+    candidates = [f for f in files if f != chosen]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda f: (0 if "q4" in f.lower() else 1, f))
+    return candidates[0]
+
+
+def _call_qwen_prompt(prompt, duration, llm_model, vision_model, skill, think_mode,
+                      seed, images, videos):
+    """调用 ComfyUI_Qwen_H3_Prompt 的本地节点生成 H3 提示词。"""
+    try:
+        from ComfyUI_Qwen_H3_Prompt.node import QwenH3Prompt
+    except Exception:
+        import sys
+        QwenH3Prompt = None
+        for name, mod in list(sys.modules.items()):
+            if "Qwen_H3_Prompt" in name and hasattr(mod, "QwenH3Prompt"):
+                QwenH3Prompt = mod.QwenH3Prompt
+                break
+            sub = sys.modules.get(name + ".node")
+            if sub is not None and hasattr(sub, "QwenH3Prompt"):
+                QwenH3Prompt = sub.QwenH3Prompt
+                break
+        if QwenH3Prompt is None:
+            raise ValueError("Qwen 写词需要安装 ComfyUI_Qwen_H3_Prompt 节点包")
+    ref_images = {f"reference_image_{i}": img for i, img in enumerate(images[:9])}
+    ref_videos = {f"reference_video_{i}": vid[:360] for i, vid in enumerate(videos[:3])}
+
+    def _invoke(model_name):
+        return QwenH3Prompt.execute(
+            prompt=prompt, skill=skill, duration=float(duration),
+            llm_model=model_name, vision_model=vision_model,
+            think_mode=bool(think_mode), reasoning_effort="medium", seed=int(seed),
+            max_tokens=8192, video_sample_frames_per_sec=2, force_unload_model=True,
+            reference_images=ref_images or None, reference_videos=ref_videos or None)
+
+    try:
+        out = _invoke(llm_model)
+    except Exception as e:
+        msg = str(e)
+        if "exited while loading the model" in msg or "gguf_init_from_reader" in msg:
+            alt = _qwen_model_fallback(llm_model)
+            if alt is None:
+                raise ValueError(
+                    f"Qwen 模型 {llm_model} 加载失败（文件可能损坏），且没有其他可用的 GGUF") from e
+            print(f"[Zoey H3] Qwen 模型 {llm_model} 加载失败（文件损坏），自动改用 {alt}")
+            out = _invoke(alt)
+        else:
+            raise
+    args = getattr(out, "args", None) or []
+    if not args:
+        raise RuntimeError("Qwen 提示词节点没有返回内容")
+    return str(args[0])
+
+
 def _expand_char_tags(text, char_pic):
     """把 @C1/@c1/@char1... 展开为 <Picture N>（char_pic: {角色序号: Picture 编号}）。"""
     def repl(match):
@@ -942,19 +1236,26 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         import folder_paths
         import comfy.samplers
         loras = [_NONE] + folder_paths.get_filename_list("loras")
+        qwen_models, qwen_projectors, qwen_skills = _qwen_options()
+        preferred_llm = "Qwen3.8-27B-UD-Q4_K_XL.gguf"
+        if preferred_llm not in qwen_models:
+            preferred_llm = qwen_models[0]
+        preferred_mmproj = "mmproj-BF16.gguf"
+        if preferred_mmproj not in qwen_projectors:
+            preferred_mmproj = qwen_projectors[0]
         optional = {}
         for i in range(_IMAGE_SLOTS):
             optional[f"ref_image_{i}"] = ("IMAGE",)
-        # 遮罩替换模式：源视频帧 / 源音轨 / 手绘遮罩
-        optional["replace_video"] = ("IMAGE", {"tooltip": "遮罩替换：源视频帧（VHS_LoadVideo 等）"})
-        optional["replace_audio"] = ("AUDIO", {"tooltip": "遮罩替换：源视频音轨（默认原样保留）"})
-        optional["replace_mask"] = ("MASK", {"tooltip": "遮罩替换：手绘/外部遮罩；连了就跳过 SAM3"})
         optional["negative"] = ("CONDITIONING", {"tooltip": "长视频分段采样用的负向条件；接一个空/负面 ClipTextEncode"})
         for i in range(_VIDEO_SLOTS):
             optional[f"ref_video_{i}"] = ("IMAGE",)
             optional[f"ref_video_audio_{i}"] = ("AUDIO",)
         for i in range(_AUDIO_SLOTS):
             optional[f"ref_audio_{i}"] = ("AUDIO",)
+        # 角色替换专用输入（char_swap 开启时使用）
+        optional["cs_video"] = ("IMAGE", {"tooltip": "角色替换：源视频帧（24fps，如 VHS_LoadVideo 的输出）"})
+        optional["cs_image"] = ("IMAGE", {"tooltip": "角色替换：要换上去的人物图（锁定脸和服装）"})
+        optional["cs_audio"] = ("AUDIO", {"tooltip": "角色替换：源视频音轨（可选，接上后语音/口型沿用原片）"})
         # 长视频分段：第2段起每段一个提示词槽位（固定 15 个，留空=沿用上一段）
         for i in range(1, 16):
             optional[f"prompt_{i}"] = ("STRING", {"multiline": True, "default": "",
@@ -997,7 +1298,7 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                     "default": "",
                     "placeholder": "永久全局素材库（前端渲染，值不存工作流）",
                 }),
-                "mode": (["参考", "T2V", "I2V", "自动", "遮罩替换"], {"default": "参考"}),
+                "mode": (["参考", "T2V", "I2V", "自动"], {"default": "参考"}),
                 "sage_attention": ("BOOLEAN", {
                     "default": False,
                     "label_on": "启用 SageAttention",
@@ -1063,28 +1364,35 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                 "tile_overlap": ("INT", {"default": 10, "min": 2, "max": 128, "step": 2, "tooltip": "相邻块重叠（latent 单位），越大接缝越顺、耗时越多"}),
                 "long_segments": ("INT", {"default": 1, "min": 1, "max": 40,
                                           "tooltip": "总段数：>1 时按 duration 每段生成、末帧续接后拼接成一条长视频（duration 为每段时长）"}),
-                # ── 遮罩角色替换（模式=遮罩替换；追加在末尾，不动旧控件索引） ──
-                "replace_sam3_model": (_sam3_choices(), {"default": _sam3_default(),
-                                                         "tooltip": "SAM3 权重（models/checkpoints，建议 sam3.1 multiplex fp16）"}),
-                "replace_seg_prompt": ("STRING", {"default": "person",
-                                                  "placeholder": "要分割的英文名词，如 person / car / robot"}),
-                "replace_detect_threshold": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "replace_max_objects": ("INT", {"default": 1, "min": 0, "max": 64,
-                                                "tooltip": "最多跟踪几个目标；0=CUDA 内部上限"}),
-                "replace_object_indices": ("STRING", {"default": "",
-                                                      "placeholder": "取哪些跟踪目标，逗号分隔如 0,2；空=全部"}),
-                "replace_detect_interval": ("INT", {"default": 1, "min": 0, "max": 8,
-                                                    "tooltip": "每隔 N 帧重新检测一次（1=每帧；0 按 1 处理）"}),
-                "replace_mask_grow": ("INT", {"default": 16, "min": 0, "max": 400,
-                                              "tooltip": "遮罩外扩像素；盖住头发/边缘，过大吃背景"}),
-                "replace_mask_feather": ("INT", {"default": 6, "min": 0, "max": 128,
-                                                 "tooltip": "遮罩羽化，减接缝"}),
-                "replace_invert_mask": ("BOOLEAN", {"default": False, "label_on": "反选", "label_off": "不反选"}),
-                "replace_preserve_audio": ("BOOLEAN", {"default": True, "label_on": "保留原音", "label_off": "重新生成"}),
-                "replace_denoise": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 1.0, "step": 0.01,
-                                              "tooltip": "遮罩内重绘强度；1=完全重绘"}),
-                "replace_lock_background": ("BOOLEAN", {"default": False, "label_on": "追加约束", "label_off": "关闭",
-                                                        "tooltip": "提示词里再追加「角色融入源视频场景」；默认提示词已包含，短提示词时打开"}),
+                # ── 流式解码（追加在末尾，不动旧控件索引）──
+                "streamed_decode": ("BOOLEAN", {"default": True, "advanced": True,
+                                                "label_on": "流式", "label_off": "整段",
+                                                "tooltip": "按 H3 因果块分段解码，高分辨率/长片时避免整段像素帧同时进内存；非 H3 阶梯 latent 自动回退整段解码。"}),
+                # ── 小脸修复（追加在末尾，不动旧控件索引）──
+                "face_refine": ("BOOLEAN", {"default": False, "label_on": "开", "label_off": "关",
+                                            "tooltip": "小脸修复：逐帧追脸→裁切→用 H3 对脸部局部重绘→羽化贴回。每段多跑一次采样，耗时约增加 30-50%。"}),
+                "face_refine_detector": (_face_detector_names(), {"default": "face_yolov8n.pt",
+                                                                  "tooltip": "人脸检测模型（放在 models/ultralytics/bbox/）。"}),
+                "face_refine_canvas": ("INT", {"default": 768, "min": 512, "max": 1024, "step": 64,
+                                               "tooltip": "脸部重绘画布边长；768 是 H3 原生短边。"}),
+                "face_refine_denoise": ("FLOAT", {"default": 0.35, "min": 0.1, "max": 0.9, "step": 0.05,
+                                                  "tooltip": "脸部重绘强度：越大改得越多；小脸建议 0.3-0.4，超过 0.5 容易把五官重绘没。"}),
+                # ── 自动分段（追加在末尾，不动旧控件索引）──
+                "auto_segment": ("BOOLEAN", {"default": False, "label_on": "自动分段", "label_off": "关闭",
+                                             "tooltip": "开启：按总时长把整段提示词平均拆成多段（每段=duration秒），开头的参考项目声明自动带进每段；此时忽略 prompt_1..N。"}),
+                "total_duration": ("FLOAT", {"default": 20.0, "min": 0.0, "max": 600.0, "step": 0.5,
+                                             "tooltip": "自动分段总时长（秒）；段数 = 总时长 ÷ 单段时长 duration。0 = 用 段数×单段时长。"}),
+                # ── 角色替换（追加在末尾，不动旧控件索引）──
+                "char_swap": ("BOOLEAN", {"default": False, "label_on": "换角", "label_off": "关闭",
+                                          "tooltip": "角色替换：用 cs_video 的视频表演，把角色换成 cs_image 的人物。cs 口没接时自动用已连接的第一段参考视频和第一张参考图。开启后强制参考模式、自动写换角指令、按源视频长度出片（单段，≤15s）。视频编辑固定 480p 上限（864×480 等效面积），更高分辨率会爆显存。"}),
+                # ── 内置 Qwen 写词（追加在末尾，不动旧控件索引）──
+                "qwen_prompt": ("BOOLEAN", {"default": False, "label_on": "Qwen写词", "label_off": "关闭",
+                                            "tooltip": "用本地 Qwen3.8 把提示词框里的描述写成完整 H3 提示词（异步加载 llama.cpp，约 30-90 秒；参考图/视频自动带入）。"}),
+                "qwen_llm": (qwen_models, {"default": preferred_llm, "tooltip": "models/LLM/Qwen3.8 下的 GGUF 语言模型。"}),
+                "qwen_mmproj": (qwen_projectors, {"default": preferred_mmproj, "tooltip": "视觉投影器（mmproj）。"}),
+                "qwen_skill": (qwen_skills, {"default": "auto", "tooltip": "Qwen 用的 H3 提示词技能；auto 自动路由。"}),
+                "qwen_think": ("BOOLEAN", {"default": False, "label_on": "思考", "label_off": "关闭",
+                                           "tooltip": "开启 Qwen 思考模式（更慢、更细）。"}),
             },
             "optional": optional,
         }
@@ -1105,14 +1413,48 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                 cfg=4.0, sampler_name="res_multistep", scheduler="simple",
                 last_lora_name=_NONE, last_lora_strength=1.0, last_lora_clip=0.0, last_steps=0,
                 tiled_enabled=False, tiles_x=2, tiles_y=2, tile_overlap=10,
-                long_segments=1,
-                replace_sam3_model=_NONE, replace_seg_prompt="person",
-                replace_detect_threshold=0.5, replace_max_objects=1,
-                replace_object_indices="", replace_detect_interval=1,
-                replace_mask_grow=16, replace_mask_feather=6,
-                replace_invert_mask=False, replace_preserve_audio=True,
-                replace_denoise=1.0, replace_lock_background=False,
+                long_segments=1, streamed_decode=True,
+                face_refine=False, face_refine_detector="face_yolov8n.pt",
+                face_refine_canvas=768, face_refine_denoise=0.35,
+                auto_segment=False, total_duration=0.0, char_swap=False,
+                qwen_prompt=False, qwen_llm="", qwen_mmproj="", qwen_skill="auto",
+                qwen_think=False,
                 **refs):
+        # ── 内置 Qwen 写词：必须在加载 H3 模型之前跑（它会卸载显存里的模型）──
+        if qwen_prompt:
+            qi_images = {f"ref_image_{i}": refs.get(f"ref_image_{i}") for i in range(_IMAGE_SLOTS)}
+            qi_videos = {f"ref_video_{i}": refs.get(f"ref_video_{i}") for i in range(_VIDEO_SLOTS)}
+            qi_video_audios = {f"ref_video_audio_{i}": refs.get(f"ref_video_audio_{i}")
+                               for i in range(_VIDEO_SLOTS)}
+            qi_audios = {f"ref_audio_{i}": refs.get(f"ref_audio_{i}") for i in range(_AUDIO_SLOTS)}
+            _inject_tray(qi_images, qi_videos, qi_audios, _parse_ref_tray(tray))
+            if char_swap:
+                _apply_char_swap(qi_images, qi_videos, qi_video_audios,
+                                 refs.get("cs_video"), refs.get("cs_image"), refs.get("cs_audio"))
+            prompt = _call_qwen_prompt(
+                prompt, duration, qwen_llm, qwen_mmproj, qwen_skill, qwen_think, seed,
+                [v for v in qi_images.values() if v is not None],
+                [v for v in qi_videos.values() if v is not None])
+            # Qwen 结束后等 llama-server 真正退出、显存回收，再加载 H3 大模型，
+            # 否则可能出现 aimdo/CUDA 图状态残留导致的非法访存
+            try:
+                import time as _time
+                import torch as _torch
+                import comfy.model_management as _mm
+                _torch.cuda.synchronize()
+                for _ in range(30):
+                    free, total = _torch.cuda.mem_get_info()
+                    if free > 0.75 * total:
+                        break
+                    _mm.soft_empty_cache()
+                    _time.sleep(0.5)
+            except Exception:
+                pass
+            # Qwen 生成的提示词已自带参考说明：跳过导演台与自动声明，避免重复/冲突
+            director_mode = False
+            auto_declaration = False
+            ref_purposes = "{}"
+
         # ── 内置模型加载：UNet + CLIP + VAE + 音频 VAE，再叠 LoRA ──
         model = _load_unet(unet_name)
         clip = _load_clip(clip_name)
@@ -1120,30 +1462,39 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         audio_vae = _load_vae(audio_vae_name) if audio_vae_name and audio_vae_name != _NONE else None
         parsed_loras = _parse_loras(loras)
         for lora_name, lora_model, lora_clip in parsed_loras:
-            model, clip = _apply_lora(model, clip, lora_name, lora_model, lora_clip)
+            # 与官方 LoraLoaderModelOnly 一致：只打模型，clip=None（H3 的 int8 文本编码器
+            # 不接受 LoRA 补丁，且带 clip 调 load_lora_for_models 会走慢路径）
+            model, _ = _apply_lora(model, None, lora_name, lora_model, 0.0)
 
-        # 遮罩角色替换：源视频 + SAM3 自动遮罩，内部完成采样后直接出片
-        if mode == "遮罩替换":
-            return self._run_mask_replace(
-                model, clip, vae, audio_vae, prompt, resolution, ref_image_size,
-                ref_purposes, tray, replace_sam3_model, replace_seg_prompt,
-                replace_detect_threshold, replace_max_objects, replace_object_indices,
-                replace_detect_interval, replace_mask_grow, replace_mask_feather,
-                replace_invert_mask, replace_preserve_audio, replace_denoise,
-                replace_lock_background, negative, seed, steps, cfg, sampler_name,
-                scheduler, **refs)
+        # 自动分段：总时长 ÷ 单段时长 = 段数，整段提示词均分，每段带开头参考项目
+        n = int(long_segments or 1)
+        seg_prompts = None
+        if auto_segment and not director_mode:
+            total = float(total_duration or 0.0)
+            if total <= 0:
+                total = float(duration) * n
+            n = max(1, min(40, int(round(total / max(float(duration), 0.1)))))
+            seg_prompts = _split_prompt_segments(prompt, n)
+            n = len(seg_prompts)
+
+        if char_swap and n > 1:
+            raise ValueError("角色替换只支持单段（≤15 秒）：请把 long_segments 设为 1，并关闭自动分段")
 
         first = self._segment(
             model, clip, vae, audio_vae,
-            prompt, mode, resolution, aspect, duration, ref_image_size,
+            seg_prompts[0] if seg_prompts else prompt,
+            mode, resolution, aspect, duration, ref_image_size,
             auto_declaration, director_mode, director_shots, library, tray,
             sage_attention, dialogue_convert, ref_purposes, layout, layout_enabled,
             negative, seed, steps, cfg, sampler_name, scheduler,
             last_lora_name, last_lora_strength, last_lora_clip, last_steps,
-            tiled_enabled, tiles_x, tiles_y, tile_overlap, **refs)
+            tiled_enabled, tiles_x, tiles_y, tile_overlap,
+            streamed_decode=streamed_decode,
+            face_refine=face_refine, face_refine_detector=face_refine_detector,
+            face_refine_canvas=face_refine_canvas, face_refine_denoise=face_refine_denoise,
+            char_swap=char_swap, **refs)
 
         # 分段长视频：第1段已生成；2..N 段末帧续接后按序拼接，输出一条完整视频
-        n = int(long_segments or 1)
         if n <= 1:
             return first
 
@@ -1154,9 +1505,12 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         seg_audios = [audio] if audio is not None else []
         seg_refs = {k: v for k, v in refs.items() if not k.startswith("prompt_")}
         prev = frames[-1:]
-        last_prompt = prompt
+        last_prompt = seg_prompts[0] if seg_prompts else prompt
         for i in range(2, n + 1):
-            p = (refs.get(f"prompt_{i - 1}") or "").strip() or last_prompt
+            if seg_prompts:
+                p = seg_prompts[i - 1]
+            else:
+                p = (refs.get(f"prompt_{i - 1}") or "").strip() or last_prompt
             last_prompt = p
             r = self._segment(
                 model, clip, vae, audio_vae,
@@ -1166,7 +1520,11 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                 negative, seed, steps, cfg, sampler_name, scheduler,
                 last_lora_name, last_lora_strength, last_lora_clip, last_steps,
                 tiled_enabled, tiles_x, tiles_y, tile_overlap,
-                width_override=W, height_override=H, prev_frame=prev, **seg_refs)
+                width_override=W, height_override=H, prev_frame=prev,
+                streamed_decode=streamed_decode,
+                face_refine=face_refine, face_refine_detector=face_refine_detector,
+                face_refine_canvas=face_refine_canvas, face_refine_denoise=face_refine_denoise,
+                char_swap=char_swap, **seg_refs)
             fr, au = r[7], r[8]
             seg_frames.append(fr)
             if au is not None:
@@ -1178,6 +1536,9 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         if len(seg_audios) == n and all(a is not None for a in seg_audios):
             out_audio = dict(seg_audios[0])
             out_audio["waveform"] = _torch.cat([a["waveform"] for a in seg_audios], dim=-1)
+        if seg_prompts:
+            prompt_text = "\n".join(
+                f"[第{k + 1}段] {t}" for k, t in enumerate(seg_prompts))
         return (model, vae, audio_vae, clip, cond, latent, prompt_text, out_frames, out_audio, settings)
 
     def _segment(self, model, clip, vae, audio_vae, prompt, mode, resolution, aspect, duration,
@@ -1187,7 +1548,10 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                  cfg=4.0, sampler_name="res_multistep", scheduler="simple",
                  last_lora_name=_NONE, last_lora_strength=1.0, last_lora_clip=0.0, last_steps=0,
                  tiled_enabled=False, tiles_x=2, tiles_y=2, tile_overlap=10,
-                 composed_prompt=None, width_override=None, height_override=None, **refs):
+                 composed_prompt=None, width_override=None, height_override=None,
+                 streamed_decode=True, face_refine=False,
+                 face_refine_detector="face_yolov8n.pt", face_refine_canvas=768,
+                 face_refine_denoise=0.35, char_swap=False, **refs):
         # 用已加载的 model/clip/vae 做单段生成（不重复加载）：process 与长视频节点都调这里
         ref_images = {}
         for i in range(_IMAGE_SLOTS):
@@ -1207,15 +1571,24 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         tray_entries = _parse_ref_tray(tray)
         tray_img, tray_vid, tray_aud = _inject_tray(ref_images, ref_videos, ref_audios, tray_entries)
 
+        # 角色替换：专用口优先；没接就退回第一段已连接参考视频 + 第一张参考图
+        swap_line = ""
+        length_override = None
+        cs_img = cs_vid = cs_aud = 0
+        if char_swap:
+            swap_line, length_override, cs_img, cs_vid, cs_aud = _apply_char_swap(
+                ref_images, ref_videos, ref_video_audios,
+                refs.get("cs_video"), refs.get("cs_image"), refs.get("cs_audio"))
+
         port_img = sum(1 for i in range(_IMAGE_SLOTS) if refs.get(f"ref_image_{i}") is not None)
         port_vid = sum(1 for i in range(_VIDEO_SLOTS) if refs.get(f"ref_video_{i}") is not None)
         port_vid_aud = sum(1 for i in range(_VIDEO_SLOTS) if refs.get(f"ref_video_audio_{i}") is not None)
         port_aud = sum(1 for i in range(_AUDIO_SLOTS) if refs.get(f"ref_audio_{i}") is not None)
 
         counts = count_refs(
-            image_count=port_img + tray_img,
-            video_count=port_vid + tray_vid,
-            video_audio_count=port_vid_aud,
+            image_count=port_img + tray_img + cs_img,
+            video_count=port_vid + tray_vid + cs_vid,
+            video_audio_count=port_vid_aud + cs_aud,
             audio_count=port_aud + tray_aud,
         )
 
@@ -1225,7 +1598,7 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         if prev_frame is not None:
             ref_images["prev_frame"] = prev_frame
             prev_line = "保持与上一镜相同的角色、场景、服装与光线（以上一镜尾帧为续接参考）。"
-        image_slots = [i for i in range(_IMAGE_SLOTS) if refs.get(f"ref_image_{i}") is not None]
+        image_slots = [i for i in range(_IMAGE_SLOTS) if ref_images.get(f"ref_image_{i}") is not None]
         image_slots += list(range(_IMAGE_SLOTS, _IMAGE_SLOTS + tray_img))
         has_video = any(v is not None for v in ref_videos.values())
         has_audio = any(a is not None for a in ref_audios.values()) \
@@ -1262,10 +1635,20 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                 eff = "参考"
             else:
                 eff = "T2V"
+        if char_swap:
+            eff = "参考"
 
         _cw, _ch = _compute_canvas(ref_images, resolution, aspect)
         width = width_override or _cw
         height = height_override or _ch
+        # 角色替换（视频编辑）固定 480p 上限：更高分辨率在 24G 上必爆显存
+        if char_swap:
+            max_area = 864 * 480
+            area = width * height
+            if area > max_area:
+                _s = math.sqrt(max_area / area)
+                width = max(_CANVAS_MULTIPLE, int(width * _s / _CANVAS_MULTIPLE + 0.5) * _CANVAS_MULTIPLE)
+                height = max(_CANVAS_MULTIPLE, int(height * _s / _CANVAS_MULTIPLE + 0.5) * _CANVAS_MULTIPLE)
 
         if eff in ("T2V", "I2V"):
             # I2V：第一张已连接参考图作首帧；≥2 张时最后一张作尾帧（首尾帧）
@@ -1285,7 +1668,7 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                 duration, ref_image_size, auto_declaration, director_mode,
                 director_shots, library, image_slots, dialogue_convert,
                 ref_purposes, (layout if layout_enabled else ""), layout_enabled,
-                composed_prompt)
+                composed_prompt, swap_line=swap_line, length_override=length_override)
 
         if prev_line and prompt_text:
             prompt_text = prompt_text + "\n" + prev_line
@@ -1312,24 +1695,23 @@ class ZoeyMiniMaxH3ReferenceToVideo:
 
         # 最后N步注入LoRA（两段采样）：设置后节点自己采样，走 base→合成LoRA 续跑，输出画面
         if last_steps > 0 and last_lora_name != _NONE:
-            import nodes as _nodes
             if negative is None:
                 negative = clip.encode_from_tokens_scheduled(clip.tokenize(""))
             out_latent, two_info = ZoeyMiniMaxH3LastStepsLora().process(
                 model, cond, negative, latent, last_lora_name, last_lora_strength, last_lora_clip,
                 seed, steps, last_steps, cfg, sampler_name, scheduler)
-            # 完整 AV 嵌套 latent 直接给 VAEDecode/VAEDecodeAudio，由它们按 VAE 拆流解码（不再拆 tensors[0]）
-            frames = _nodes.VAEDecode().decode(vae, {"samples": out_latent["samples"]})[0]
-            audio = None
-            if audio_vae is not None:
-                from comfy_extras.nodes_audio import VAEDecodeAudio
-                audio = VAEDecodeAudio().decode(audio_vae, {"samples": out_latent["samples"]})[0]
+            frames, audio = _decode_av_output(
+                vae, audio_vae, out_latent["samples"], streamed=bool(streamed_decode))
+            if face_refine:
+                frames = _refine_frames(
+                    model, clip, vae, frames, ref_images, face_refine_detector,
+                    face_refine_canvas, face_refine_denoise, steps, cfg,
+                    sampler_name, scheduler, seed, negative, bool(streamed_decode), cond=cond)
             return (model, vae, audio_vae, clip, cond, out_latent,
                     (prompt_text or "") + " ｜ " + two_info, frames, audio, settings)
 
         # 未启用两段(low last_steps/无 last_lora)时也做单段采样，让输出节点总能出片
         import comfy.sample as _cs
-        import nodes as _n3
         if negative is None:
             negative = clip.encode_from_tokens_scheduled(clip.tokenize(""))
         latent_image = latent["samples"]
@@ -1340,11 +1722,13 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         samples = _cs.sample(model, noise, steps, cfg, sampler_name, scheduler, cond, negative, latent_image,
                              denoise=1.0, force_full_denoise=True, noise_mask=latent.get("noise_mask"),
                              callback=latent_preview.prepare_callback(model, steps), seed=seed)
-        frames = _n3.VAEDecode().decode(vae, {"samples": samples})[0]
-        audio = None
-        if audio_vae is not None:
-            from comfy_extras.nodes_audio import VAEDecodeAudio
-            audio = VAEDecodeAudio().decode(audio_vae, {"samples": samples})[0]
+        frames, audio = _decode_av_output(
+            vae, audio_vae, samples, streamed=bool(streamed_decode))
+        if face_refine:
+            frames = _refine_frames(
+                model, clip, vae, frames, ref_images, face_refine_detector,
+                face_refine_canvas, face_refine_denoise, steps, cfg,
+                sampler_name, scheduler, seed, negative, bool(streamed_decode))
         return (model, vae, audio_vae, clip, cond, latent, prompt_text, frames, audio, settings)
 
     def _compose_plain_director(self, shots_json, dialogue_convert=True, layout="{}"):
@@ -1448,11 +1832,12 @@ class ZoeyMiniMaxH3ReferenceToVideo:
                     ref_video_audios, ref_audios, counts, width, height, duration,
                     ref_image_size, auto_declaration, director_mode, director_shots,
                     library, image_slots, dialogue_convert=True, ref_purposes="{}",
-                    layout="{}", layout_enabled=True, composed_prompt=None):
+                    layout="{}", layout_enabled=True, composed_prompt=None,
+                    swap_line="", length_override=None):
         # 长视频续接：主节点已组合好提示词，这里直接复用（跳过二次 @ 展开/用途/布局注入）
         if composed_prompt is not None:
-            prompt_text = composed_prompt
-            length = _frame_count(duration)
+            prompt_text = (swap_line + "\n" + composed_prompt) if swap_line else composed_prompt
+            length = length_override if length_override is not None else _frame_count(duration)
             if audio_vae is None and (any(v is not None for v in ref_video_audios.values())
                                       or any(a is not None for a in ref_audios.values())):
                 raise ValueError("参考模式引用了音频素材，请选择 audio_vae_name")
@@ -1535,6 +1920,12 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         if audio_vae is None and (paired_audio or any(a is not None for a in ref_audios.values())):
             raise ValueError("参考模式引用了音频素材，请选择 audio_vae_name")
 
+        # 角色替换：换角指令置顶；长度按源视频帧数覆盖（与原片节奏对齐）
+        if swap_line:
+            prompt_text = swap_line + "\n" + prompt_text
+        if length_override is not None:
+            length = length_override
+
         outputs = MiniMaxH3ReferenceToVideo.execute(
             clip=clip, prompt=prompt_text, width=width, height=height, length=length,
             ref_image_size=ref_image_size, vae=vae, audio_vae=audio_vae,
@@ -1543,166 +1934,6 @@ class ZoeyMiniMaxH3ReferenceToVideo:
         )
         return (outputs.args[0], outputs.args[1], prompt_text)
 
-
-    def _run_mask_replace(self, model, clip, vae, audio_vae, prompt, resolution,
-                          ref_image_size, ref_purposes, tray, sam3_model, seg_prompt,
-                          detect_threshold, max_objects, object_indices, detect_interval,
-                          mask_grow, mask_feather, invert_mask, preserve_audio, denoise,
-                          lock_background, negative, seed, steps, cfg, sampler_name,
-                          scheduler, **refs):
-        """遮罩替换：源视频 + SAM3 自动遮罩（可选手绘），遮罩内重绘、遮罩外/音频保持原样。"""
-        import torch
-        import comfy.model_management
-        import comfy.sample as _cs
-        import latent_preview
-        import nodes as _n
-        from comfy_extras.nodes_minimax_h3 import temporal_shape
-        from .zoey_minimax_h3_mask import (
-            REPLACE_DEFAULT_PROMPT, _align_frames, _canvas_from_source,
-            _feather_mask, _fit_mask, _grow_mask, _resize_frames, _sam3_track_masks,
-        )
-
-        tray_entries = _parse_ref_tray(tray)
-
-        # 源视频：专用口 > 已连接的参考视频端口（及其配对音轨）> 托盘视频
-        video = refs.get("replace_video")
-        src_audio = refs.get("replace_audio")
-        video_slot = None
-        if video is None:
-            for i in range(_VIDEO_SLOTS):
-                if refs.get(f"ref_video_{i}") is not None:
-                    video = refs.get(f"ref_video_{i}")
-                    video_slot = i
-                    break
-        if video is None:
-            for e in tray_entries:
-                if e["type"] == "video":
-                    video = _load_tray_video(e["file"])
-                    break
-        if video is None:
-            raise ValueError("遮罩替换模式需要源视频：接 replace_video，或在参考视频端口/托盘里放一段视频")
-        if src_audio is None and video_slot is not None:
-            src_audio = refs.get(f"ref_video_audio_{video_slot}")
-        ext_mask = refs.get("replace_mask")
-
-        n_src = int(video.shape[0])
-        n = _align_frames(n_src)
-        if n < n_src:
-            video = video[:n]
-        cw, ch = _canvas_from_source(int(video.shape[2]), int(video.shape[1]), resolution)
-        frames = _resize_frames(video, cw, ch)
-
-        # 参考图：端口 + 托盘（与参考模式同样的 @P 编号顺序）
-        ref_images = {}
-        for i in range(_IMAGE_SLOTS):
-            ref_images[f"ref_image_{i}"] = refs.get(f"ref_image_{i}")
-        tray_imgs, _, _ = _inject_tray(ref_images, {}, {}, [e for e in tray_entries if e["type"] == "image"])
-        tray_img = tray_imgs
-        port_img = sum(1 for i in range(_IMAGE_SLOTS) if refs.get(f"ref_image_{i}") is not None)
-        counts = count_refs(port_img + tray_img, 0, 0, 0)
-        image_slots = [i for i in range(_IMAGE_SLOTS) if refs.get(f"ref_image_{i}") is not None]
-        image_slots += list(range(_IMAGE_SLOTS, _IMAGE_SLOTS + tray_img))
-
-        # 托盘图片用途并入 ref_purposes
-        if any((e["type"] == "image" and e.get("kind")) for e in tray_entries):
-            try:
-                merged_purposes = json.loads(ref_purposes or "{}")
-            except Exception:
-                merged_purposes = {}
-            if not isinstance(merged_purposes, dict):
-                merged_purposes = {}
-            ti = 0
-            for e in tray_entries:
-                if e["type"] == "image":
-                    if e.get("kind"):
-                        merged_purposes[str(_IMAGE_SLOTS + ti)] = e["kind"]
-                    ti += 1
-            ref_purposes = json.dumps(merged_purposes, ensure_ascii=False)
-
-        # 遮罩：手绘优先，否则 SAM3 文本分割 + 逐帧跟踪
-        if ext_mask is not None:
-            m = _fit_mask(ext_mask, n, ch, cw)
-            mask_src = "手绘遮罩"
-        else:
-            sam_masks = _sam3_track_masks(
-                frames, sam3_model, seg_prompt, detect_threshold, max_objects,
-                object_indices, detect_interval)
-            m = _fit_mask(sam_masks, n, ch, cw)
-            mask_src = f"SAM3:{seg_prompt.strip()}"
-        if invert_mask:
-            m = 1.0 - m
-        m = _grow_mask(m, int(mask_grow))
-        m = _feather_mask(m, int(mask_feather)).clamp(0.0, 1.0)
-        m = m.to(frames.device)
-
-        # 提示词：空则用模板；@ 展开 + 用途标注（不加通用声明行，实测会误导模型）
-        text = (prompt or "").strip() or REPLACE_DEFAULT_PROMPT
-        prompt_text = expand_at_tags(text, counts)
-        purpose_lines = _build_purpose_lines(ref_purposes, image_slots)
-        if purpose_lines:
-            prompt_text = "\n".join(purpose_lines) + "\n" + prompt_text
-        if lock_background:
-            prompt_text = ("Place the subject inside the source video's scene: match its camera angle, scale, "
-                           "perspective, lighting and color palette. Everything outside the replaced subject "
-                           "(background, other people, camera motion, timing and framing) stays exactly as in "
-                           "the source video.\n" + prompt_text)
-
-        used_refs = {k: v for k, v in ref_images.items() if v is not None}
-        outputs = MiniMaxH3ReferenceToVideo.execute(
-            clip=clip, prompt=prompt_text, width=cw, height=ch, length=n,
-            ref_image_size=ref_image_size, vae=vae, audio_vae=audio_vae,
-            ref_images=used_refs or None,
-            ref_videos=None, ref_video_audios=None, ref_audios=None,
-        )
-        cond = outputs.args[0]
-
-        # AV latent：源视频编码 + 遮罩；音频默认保留
-        video_z = vae.encode(frames)
-        audio_t = temporal_shape(n)[2]
-        if src_audio is not None and preserve_audio:
-            if audio_vae is None:
-                raise ValueError("要保留源音频，请选择 audio_vae_name")
-            dur = n / 24.0
-            wf = src_audio["waveform"]
-            want = int(round(dur * src_audio["sample_rate"]))
-            if wf.shape[-1] > want:
-                src_audio = dict(src_audio)
-                src_audio["waveform"] = wf[..., :want]
-            from comfy_extras.nodes_audio import VAEEncodeAudio
-            az = VAEEncodeAudio.execute(audio_vae, src_audio).args[0]["samples"]
-            audio_latent = {"samples": az, "noise_mask": torch.zeros_like(az)}
-        else:
-            az = torch.zeros([1, 32, 2, audio_t],
-                             device=comfy.model_management.intermediate_device())
-            audio_latent = {"samples": az, "noise_mask": torch.ones_like(az)}
-
-        video_latent = {"samples": video_z, "noise_mask": m}
-        from comfy_extras.nodes_lt import LTXVConcatAVLatent
-        latent = LTXVConcatAVLatent.execute(video_latent, audio_latent).args[0]
-
-        latent_image = latent["samples"]
-        noise = _cs.prepare_noise(latent_image, int(seed), None)
-        if negative is None:
-            negative = clip.encode_from_tokens_scheduled(clip.tokenize(""))
-        callback = latent_preview.prepare_callback(model, int(steps))
-        samples = _cs.sample(
-            model, noise, int(steps), float(cfg), sampler_name, scheduler,
-            cond, negative, latent_image,
-            denoise=float(denoise), force_full_denoise=float(denoise) >= 1.0,
-            noise_mask=latent.get("noise_mask"), callback=callback, seed=int(seed))
-
-        frames_out = _n.VAEDecode().decode(vae, {"samples": samples})[0]
-        audio_out = None
-        if audio_vae is not None:
-            from comfy_extras.nodes_audio import VAEDecodeAudio
-            audio_out = VAEDecodeAudio().decode(audio_vae, {"samples": samples})[0]
-
-        settings = json.dumps({
-            "mode": "遮罩替换", "mask": mask_src, "frames": n,
-            "canvas": [cw, ch], "mask_percent": round(float(m.mean()) * 100.0, 1),
-            "steps": int(steps), "cfg": float(cfg), "seed": int(seed),
-        }, ensure_ascii=False)
-        return (model, vae, audio_vae, clip, cond, latent, prompt_text, frames_out, audio_out, settings)
 
 
 # ── 风格下拉选择器（内置多风格 → 输出对应提示词；可选把模板里的 [STYLE] 替换掉） ──
