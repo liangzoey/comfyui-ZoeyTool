@@ -56,7 +56,9 @@ function scheduleSaveLibrary() {
   saveLibraryTimer = setTimeout(saveLibrary, 500);
 }
 
-const NODE_TYPE = "ZoeyMiniMaxH3ReferenceToVideo";
+const NODE_TYPE = "ZoeyMiniMaxH3AllInOne";
+const LEGACY_NODE_TYPE = "ZoeyMiniMaxH3ReferenceToVideo";
+const isMainNodeType = (t) => t === NODE_TYPE || t === LEGACY_NODE_TYPE;
 const EXT_NAME = "Zoey.MiniMaxH3.RefPicker";
 
 const STYLE = `
@@ -4761,7 +4763,7 @@ const WIDGET_LABELS = {
   "streamed_decode": "流式解码",
 };
 function relabelWidget(node, inputName, widget) {
-  if (!widget || node?.comfyClass !== NODE_TYPE) return widget;
+  if (!widget || !isMainNodeType(node?.comfyClass)) return widget;
   const label = WIDGET_LABELS[inputName];
   if (label) widget.label = label;
   return widget;
@@ -4773,26 +4775,26 @@ function patchWidgets() {
 
   const origString = ComfyWidgets.STRING;
   ComfyWidgets.STRING = function (node, inputName, inputData, opts) {
-    if (node?.comfyClass === NODE_TYPE && inputName === "prompt") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "prompt") {
       const editorWidget = createPromptEditor(node, inputName, inputData);
       attachPicker(node, editorWidget);
       return { widget: editorWidget };
     }
-    if (node?.comfyClass === NODE_TYPE && inputName === "director_shots") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "director_shots") {
       const dirWidget = createDirectorPanel(node, inputName, inputData);
       setupDirectorToggle(node, dirWidget);
       return { widget: dirWidget };
     }
-    if (node?.comfyClass === NODE_TYPE && inputName === "library") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "library") {
       return { widget: createLibraryWidget(node, inputName, inputData) };
     }
-    if (node?.comfyClass === NODE_TYPE && inputName === "tray") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "tray") {
       return { widget: createTrayWidget(node, inputName, inputData) };
     }
-    if (node?.comfyClass === NODE_TYPE && inputName === "ref_purposes") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "ref_purposes") {
       return { widget: createRefPurposesWidget(node, inputName, inputData) };
     }
-    if (node?.comfyClass === NODE_TYPE && inputName === "loras") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "loras") {
       const loraWidget = createLorasWidget(node, inputName, inputData);
       // 链到 onConfigure：所有控件值就绪后自愈一次（schema 变更导致的错位值）
       const prevConf = node.onConfigure;
@@ -4802,7 +4804,7 @@ function patchWidgets() {
       };
       return { widget: loraWidget };
     }
-    if (node?.comfyClass === NODE_TYPE && inputName === "layout") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "layout") {
       return { widget: createLayoutWidget(node, inputName, inputData) };
     }
     const strRes = origString.apply(this, arguments);
@@ -4812,7 +4814,7 @@ function patchWidgets() {
 
   const origFloat = ComfyWidgets.FLOAT;
   ComfyWidgets.FLOAT = function (node, inputName, inputData, opts) {
-    if (node?.comfyClass === NODE_TYPE && inputName === "duration") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "duration") {
       return { widget: createDurationWidget(node, inputName, inputData) };
     }
     const fltRes = origFloat.apply(this, arguments);
@@ -4822,12 +4824,12 @@ function patchWidgets() {
 
   const origCombo = ComfyWidgets.COMBO;
   ComfyWidgets.COMBO = function (node, inputName, inputData, opts) {
-    if (node?.comfyClass === NODE_TYPE && inputName === "mode") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "mode") {
       return { widget: createModeWidget(node, inputName, inputData) };
     }
     const cmbRes = origCombo.apply(this, arguments);
     relabelWidget(node, inputName, cmbRes?.widget);
-    if (node?.comfyClass === NODE_TYPE && inputName === "lora_list" && cmbRes?.widget) {
+    if (isMainNodeType(node?.comfyClass) && inputName === "lora_list" && cmbRes?.widget) {
       // 仅作为 LoRA 行下拉的选项源，不显示在节点上
       cmbRes.widget.hidden = true;
       if (cmbRes.widget.element) cmbRes.widget.element.style.display = "none";
@@ -4839,7 +4841,7 @@ function patchWidgets() {
   ComfyWidgets.BOOLEAN = function (node, inputName, inputData, opts) {
     const res = origBoolean.apply(this, arguments);
     relabelWidget(node, inputName, res?.widget);
-    if (node?.comfyClass === NODE_TYPE && inputName === "dialogue_convert") {
+    if (isMainNodeType(node?.comfyClass) && inputName === "dialogue_convert") {
       const w = res?.widget;
       if (w) {
         const prevCb = w.callback;
@@ -4928,7 +4930,6 @@ app.registerExtension({
 /* ── H3 主节点：long_segments 控制 prompt_1..N 动态显示/隐藏（改变段数即增减框）──
    后端预定义固定 prompt_1..prompt_15 文本框，前端按 long_segments 只显示前 (n-1) 个，
    隐藏的 computeSize 归 0。不增删 widget → 序列化稳定。 */
-const ZOEY_MAIN_NODE = "ZoeyMiniMaxH3ReferenceToVideo";
 const ZOEY_PROMPT_SLOTS = 15;
 const ZOEY_PROMPT_BOX_H = 64;
 
@@ -4982,7 +4983,7 @@ function zoeySegSetup(node) {
 app.registerExtension({
   name: "ZoeyTool/minimax-h3-segments",
   beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData?.name !== ZOEY_MAIN_NODE) return;
+    if (!isMainNodeType(nodeData?.name)) return;
     const onCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
       let r;

@@ -1230,7 +1230,7 @@ def _compose_director(shots_json, counts, image_slots, audio_slots, paired_audio
     return "\n".join(parts), min(total, 15.0), bool(ref_decl)
 
 
-class ZoeyMiniMaxH3ReferenceToVideo:
+class ZoeyMiniMaxH3AllInOne:
     @classmethod
     def INPUT_TYPES(cls):
         import folder_paths
@@ -2018,7 +2018,7 @@ class ZoeyMiniMaxH3LastStepsLora:
         loras = [_NONE] + folder_paths.get_filename_list("loras")
         return {
             "required": {
-                "model": ("MODEL", {"tooltip": "来自 ZoeyMiniMaxH3ReferenceToVideo 的 model（已含基础 LoRA，不含皮肤/质感 LoRA）"}),
+                "model": ("MODEL", {"tooltip": "来自 ZoeyMiniMaxH3AllInOne 的 model（已含基础 LoRA，不含皮肤/质感 LoRA）"}),
                 "positive": ("CONDITIONING", {"tooltip": "来自参考节点的 positive"}),
                 "negative": ("CONDITIONING", {"tooltip": "负向条件；接一个空/负面 ClipTextEncode"}),
                 "latent": ("LATENT", {"tooltip": "来自参考节点的 LATENT"}),
@@ -2101,7 +2101,7 @@ class ZoeyMiniMaxH3LastStepsLora:
 class ZoeyMiniMaxH3Ref2VA_LastSteps:
     """自包含版「参考转视频 + 最后 N 步注入 LoRA」两段采样节点。
 
-    内部复用 ZoeyMiniMaxH3ReferenceToVideo 生成参考条件与 AC/AV latent，
+    内部复用 ZoeyMiniMaxH3AllInOne 生成参考条件与 AC/AV latent，
     再走「基座整段 → LoRA 精修」：段1 基座去噪→贴合参考/运镜；段2 合成皮肤 LoRA 模型做
     denoise<1 精修→收尾注入质感。一个节点搞定：直接出视频帧。未选 last_lora 时等价于全程基座参考转视频。
     """
@@ -2110,7 +2110,7 @@ class ZoeyMiniMaxH3Ref2VA_LastSteps:
     def INPUT_TYPES(cls):
         import folder_paths
         import comfy.samplers
-        base = ZoeyMiniMaxH3ReferenceToVideo.INPUT_TYPES()
+        base = ZoeyMiniMaxH3AllInOne.INPUT_TYPES()
         loras = [_NONE] + folder_paths.get_filename_list("loras")
         base["required"].update({
             "negative": ("CONDITIONING", {"tooltip": "负向条件；接一个空/负面 ClipTextEncode"}),
@@ -2141,7 +2141,7 @@ class ZoeyMiniMaxH3Ref2VA_LastSteps:
                 last_lora_name, last_lora_strength, last_lora_clip, **refs):
         import nodes
         # 复用参考节点生成 model(vae/audio_vae) + positive(cond) + latent
-        ref_node = ZoeyMiniMaxH3ReferenceToVideo()
+        ref_node = ZoeyMiniMaxH3AllInOne()
         # 全关键字传参：基座的 process 里 tray 夹在 library 和 sage_attention 之间，
         # 按位置传会从 tray 起整体错位一格
         model, vae, audio_vae, _clip, cond, latent_in, prompt_text, _frames, _audio, _settings = ref_node.process(
@@ -2191,6 +2191,8 @@ NODE_CLASS_MAPPINGS["ZoeyStylePrompt"] = ZoeyStylePrompt
 NODE_DISPLAY_NAME_MAPPINGS["ZoeyStylePrompt"] = "Zoey - 风格下拉选择 (@)"
 
 if _H3_AVAILABLE:
-    NODE_CLASS_MAPPINGS["ZoeyMiniMaxH3ReferenceToVideo"] = ZoeyMiniMaxH3ReferenceToVideo
-    NODE_DISPLAY_NAME_MAPPINGS["ZoeyMiniMaxH3ReferenceToVideo"] = "Zoey - MiniMax H3 参考转视频 (@)"
+    NODE_CLASS_MAPPINGS["ZoeyMiniMaxH3AllInOne"] = ZoeyMiniMaxH3AllInOne
+    NODE_DISPLAY_NAME_MAPPINGS["ZoeyMiniMaxH3AllInOne"] = "Zoey - MiniMax H3 参考转视频 (@)"
+    # 旧类名保留映射，避免已保存工作流报红
+    NODE_CLASS_MAPPINGS["ZoeyMiniMaxH3ReferenceToVideo"] = ZoeyMiniMaxH3AllInOne
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
