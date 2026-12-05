@@ -48,6 +48,124 @@ def _apply_sage_attention(model):
 _NONE = "无"
 
 
+def _find_selflift_sampler():
+    """selflift-Avatar 的 SelfLiftAvatarH3Sampler（0.5 倍低分采样 + latent 分块放大）。
+
+    角色替换借它的显存策略：原生「替换人物」工作流同款。未安装时返回 None。
+    """
+    try:
+        import nodes as _nodes
+        cls = getattr(_nodes, "NODE_CLASS_MAPPINGS", {}).get("SelfLiftAvatarH3Sampler")
+        if cls is not None:
+            return cls
+    except Exception:
+        pass
+    import sys as _sys
+    for mod in list(_sys.modules.values()):
+        mapping = getattr(mod, "NODE_CLASS_MAPPINGS", None)
+        if isinstance(mapping, dict) and "SelfLiftAvatarH3Sampler" in mapping:
+            return mapping["SelfLiftAvatarH3Sampler"]
+    return None
+
+
+def _selflift_upscaler_name():
+    """models/latent_upscale_models 里的 H3 3D latent 放大模型；没有则 None。"""
+    import folder_paths
+    folder = "latent_upscale_models"
+    if folder not in folder_paths.folder_names_and_paths:
+        return None
+    names = []
+    try:
+        for p in folder_paths.get_folder_paths(folder):
+            for root, _, files in os.walk(p):
+                for f in files:
+                    if f.lower().endswith((".safetensors", ".pth")):
+                        names.append(os.path.relpath(os.path.join(root, f), p))
+    except Exception:
+        return None
+    if not names:
+        return None
+    preferred = [n for n in names if "minimax_h3_latent_upscaler" in n.lower()]
+    return (preferred or sorted(names))[0]
+
+
+def _sample_charswap_selflift(model, positive, negative, vae, latent, seed, steps, cfg):
+    """角色替换专用采样：半分辨率跑前几步 → latent 升采样 → 分块跑剩余步。
+
+    整段 175 帧 × 480p 一次性稠密采样在 24G 上必爆；这里与原生
+    替换人物工作流一致：lowres_scale=0.5、global_stream 分块、token 4096。
+    """
+    import comfy.samplers as _sp
+    import comfy.sample as _cs
+    import comfy.model_management
+    cls = _find_selflift_sampler()
+    if cls is None:
+        raise RuntimeError(
+            "角色替换需要 selflift-Avatar 自定义节点（SelfLiftAvatarH3Sampler）做分块采样；"
+            "整段稠密采样在 24G 显存上会 OOM。请安装 selflift-Avatar 后重试。")
+    latent_image = _cs.fix_empty_latent_channels(
+        model, latent["samples"], latent.get("downscale_ratio_spacial", None),
+        latent.get("downscale_ratio_temporal", None))
+    lat = dict(latent)
+    lat["samples"] = latent_image
+    n_steps = max(4, int(steps))
+    transition = max(1, min(6, n_steps - 2))
+    # sigmas 必须留在 CPU：SelfLift 的 intermediate_device 是 CPU，会在 CPU 上做
+    # noise_scaling/euler 运算；对照原生工作流的 BasicScheduler 也是 CPU 输出。
+    sigmas = _sp.calculate_sigmas(
+        model.get_model_object("model_sampling"), "simple", n_steps)
+    sampler = _sp.ksampler("euler")
+
+    upscaler = _selflift_upscaler_name()
+    if upscaler is not None:
+        rho, upscaler = 0.0, upscaler
+    else:
+        rho, upscaler = 0.6, "none"  # 无外部放大模型时退回 SelfLift-zero（VAE 往返锚定）
+
+    # 全局 --use-sage-attention 下 SelfLift 的 dense 回退会落到 sage，H3 上非法访存
+    # 会直接弄坏 CUDA 上下文；显式换回 comfy kitchen int8（原生替换人物工作流同款）。
+    try:
+        import comfy.ldm.modules.attention as _attn
+        _backend = _attn.get_attention_function("comfy_kitchen_int8", None)
+        if _backend is None:
+            _backend = _attn.get_attention_function("pytorch")
+        if _backend is not None:
+            model = model.clone()
+            model.set_model_optimized_attention(_backend)
+    except Exception as _e:
+        print(f"[Zoey H3] 设置 attention 后端失败（{_e}），沿用默认")
+
+    # 与原生替换人物工作流一致：高分阶段挂 sol-attn 块稀疏注意力，
+    # SelfLift 才能走 global_stream 全序列分块；拿不到就退回 spatial 分块。
+    tiling_mode = "global_stream"
+    tiling_kwargs = {}
+    try:
+        from comfy_extras.nodes_sparse_attention import apply_block_sparse_attention
+        model = apply_block_sparse_attention(
+            model, tau=1.3, topk_ratio=0.0, vsa=False,
+            start_percent=0.2, end_percent=1.0, min_tokens=12288,
+            dense_blocks=set(), sink_conditioning="exact_kv_and_rows",
+            extra_tokens=256, verbose=False)
+    except Exception as _e:
+        print(f"[Zoey H3] 块稀疏注意力不可用（{_e}），SelfLift 改用 spatial 分块")
+        tiling_mode = "spatial"
+        tiling_kwargs = {"tiling_mode": "manual", "tiling_tiles": 4, "tiling_axis": "height"}
+
+    print(f"[Zoey H3] 角色替换 SelfLift：{n_steps} 步 / 低分 {transition} 步 @0.5x / "
+          f"{tiling_mode} 分块 token=4096 / upscaler={upscaler}")
+    result = cls().sample(
+        low_res_model=model, positive=positive, negative=negative, vae=vae,
+        latent_image=lat, sampler=sampler, sigmas=sigmas,
+        seed=int(seed), cfg=float(cfg),
+        transition_step=transition, lowres_scale=0.5, rho=rho, w_min=0.5, w_max=1.0,
+        upscaler_model=upscaler,
+        highres_tiling=True,
+        highres_tiling_mode=tiling_mode,
+        highres_token_chunk=4096,
+        highres_weight_cache_gb=4.0, **tiling_kwargs)
+    return result["result"][0]
+
+
 def _vae_names():
     """VAE 文件列表（复用官方 VAELoader 的分类，含 video_taes / pixel_space）。"""
     import nodes
@@ -931,10 +1049,12 @@ def _inject_library(ref_images, ref_audios, img_order, aud_order, entries):
             raise ValueError(f"素材库音频加载失败：{e.get('audio_file') if kind == 'voice' else e.get('file')}（{err}）") from err
 
 
-def _apply_char_swap(ref_images, ref_videos, ref_video_audios, port_video, port_image, port_audio):
+def _apply_char_swap(ref_images, ref_videos, ref_video_audios, port_video, port_image, port_audio,
+                     src_fps=30, max_seconds=10.0, megapixels=1.0):
     """把换角素材并入参考字典；返回 (swap_line, length_override, cs_img, cs_vid, cs_aud)。
 
     专用口没接时退回第一段已连接参考视频 + 第一张参考图；两者都没有时抛错。
+    源视频按 H3 的 24fps 约定重采样（如 30fps 180 帧 → 24fps 144 帧），时长与动作速度不变。
     """
     swap_line = ""
     length_override = None
@@ -999,11 +1119,45 @@ def _apply_char_swap(ref_images, ref_videos, ref_video_audios, port_video, port_
     else:
         swap_line += f" 保留 <Video {vid_num}> 原有台词语音。"
 
-    n_len = min(int(ref_videos[vid_key].shape[0]), 362)  # H3 训练区间上限 ~15s
+    import torch as _torch
+    src = ref_videos[vid_key]
+    n_src = int(src.shape[0])
+    fps = float(src_fps or 0)
+    if fps <= 0:
+        fps = 30.0  # 旧工作流里该控件可能为 0（默认按 30fps）
+    # 1) 先按 H3 的 24fps 约定重采样（时长/动作速度不变）
+    n_24 = max(5, int(round(n_src * 24.0 / fps)))
+    if n_24 != n_src:
+        idx = _torch.linspace(0, n_src - 1, n_24).round().long()
+        src = src[idx]
+    # 2) 截断：原生替换人物工作流 frame_load_cap=240 @24fps → 10 秒
+    max_sec = float(max_seconds or 0)
+    if max_sec <= 0:
+        max_sec = 10.0
+    n_len = min(int(src.shape[0]), int(round(max_sec * 24.0)))
     while n_len % 17 != 5:
         n_len -= 1
     if n_len < 5:
         raise ValueError("角色替换的源视频太短（不足 5 帧）")
+    src = src[:n_len]
+    # 3) 参考视频缩到目标总像素（原生 ImageScaleToTotalPixels area/1MP）。
+    #    H3 会把参考视频拼进条件序列；不缩放会让 cond tokens 大数倍并撑爆显存。
+    if megapixels and megapixels > 0:
+        h, w = int(src.shape[1]), int(src.shape[2])
+        _scale = math.sqrt(float(megapixels) * 1024 * 1024 / max(1, h * w))
+        nh = max(32, int(round(h * _scale / 32.0)) * 32)
+        nw = max(32, int(round(w * _scale / 32.0)) * 32)
+        if (nh, nw) != (h, w):
+            dtype = src.dtype
+            out = []
+            for i in range(0, src.shape[0], 16):
+                x = src[i:i + 16].movedim(-1, 1).float()
+                x = _torch.nn.functional.interpolate(x, size=(nh, nw), mode="area")
+                out.append(x.movedim(1, -1))
+            src = _torch.cat(out, 0).to(dtype)
+            print(f"[Zoey H3] 换角参考视频缩放到 {nw}×{nh}（{megapixels:g}MP）")
+    ref_videos[vid_key] = src
+    print(f"[Zoey H3] 换角源视频 {n_src} 帧 @{fps:g}fps → 取前 {n_len} 帧 @24fps（上限 {max_sec:g}s）")
     length_override = n_len
     return swap_line, length_override, cs_img, cs_vid, cs_aud
 
@@ -1384,7 +1538,7 @@ class ZoeyMiniMaxH3AllInOne:
                                              "tooltip": "自动分段总时长（秒）；段数 = 总时长 ÷ 单段时长 duration。0 = 用 段数×单段时长。"}),
                 # ── 角色替换（追加在末尾，不动旧控件索引）──
                 "char_swap": ("BOOLEAN", {"default": False, "label_on": "换角", "label_off": "关闭",
-                                          "tooltip": "角色替换：用 cs_video 的视频表演，把角色换成 cs_image 的人物。cs 口没接时自动用已连接的第一段参考视频和第一张参考图。开启后强制参考模式、自动写换角指令、按源视频长度出片（单段，≤15s）。视频编辑固定 480p 上限（864×480 等效面积），更高分辨率会爆显存。"}),
+                                          "tooltip": "角色替换：用 cs_video 的视频表演，把角色换成 cs_image 的人物。cs 口没接时自动用已连接的第一段参考视频和第一张参考图。开启后强制参考模式、自动写换角指令、按源视频长度出片（单段，≤15s），源视频按 char_swap_fps→24fps 重采样。走 SelfLift 半分辨率 + 分块采样，分辨率上限 1MP。"}),
                 # ── 内置 Qwen 写词（追加在末尾，不动旧控件索引）──
                 "qwen_prompt": ("BOOLEAN", {"default": False, "label_on": "Qwen写词", "label_off": "关闭",
                                             "tooltip": "用本地 Qwen3.8 把提示词框里的描述写成完整 H3 提示词（异步加载 llama.cpp，约 30-90 秒；参考图/视频自动带入）。"}),
@@ -1393,6 +1547,11 @@ class ZoeyMiniMaxH3AllInOne:
                 "qwen_skill": (qwen_skills, {"default": "auto", "tooltip": "Qwen 用的 H3 提示词技能；auto 自动路由。"}),
                 "qwen_think": ("BOOLEAN", {"default": False, "label_on": "思考", "label_off": "关闭",
                                            "tooltip": "开启 Qwen 思考模式（更慢、更细）。"}),
+                # ── 换角源视频帧率（追加在末尾，不动旧控件索引）──
+                "char_swap_fps": ("INT", {"default": 30, "min": 0, "max": 120,
+                                          "tooltip": "换角源视频帧率：按 H3 的 24fps 约定重采样（30fps→每5帧抽1帧）。设成视频真实帧率，时长与动作速度不变；0=按 30fps。"}),
+                "char_swap_max_sec": ("FLOAT", {"default": 10.0, "min": 0.0, "max": 15.0, "step": 0.5,
+                                                "tooltip": "换角最多取源视频前多少秒。原生替换人物工作流 frame_load_cap=240 即 10 秒；更长会爆显存。0=按 10 秒。"}),
             },
             "optional": optional,
         }
@@ -1418,7 +1577,7 @@ class ZoeyMiniMaxH3AllInOne:
                 face_refine_canvas=768, face_refine_denoise=0.35,
                 auto_segment=False, total_duration=0.0, char_swap=False,
                 qwen_prompt=False, qwen_llm="", qwen_mmproj="", qwen_skill="auto",
-                qwen_think=False,
+                qwen_think=False, char_swap_fps=30, char_swap_max_sec=10.0,
                 **refs):
         # ── 内置 Qwen 写词：必须在加载 H3 模型之前跑（它会卸载显存里的模型）──
         if qwen_prompt:
@@ -1430,7 +1589,9 @@ class ZoeyMiniMaxH3AllInOne:
             _inject_tray(qi_images, qi_videos, qi_audios, _parse_ref_tray(tray))
             if char_swap:
                 _apply_char_swap(qi_images, qi_videos, qi_video_audios,
-                                 refs.get("cs_video"), refs.get("cs_image"), refs.get("cs_audio"))
+                                 refs.get("cs_video"), refs.get("cs_image"), refs.get("cs_audio"),
+                                 src_fps=char_swap_fps, max_seconds=char_swap_max_sec,
+                                 megapixels=0.0)  # Qwen 只抽 30 帧，不必缩放
             prompt = _call_qwen_prompt(
                 prompt, duration, qwen_llm, qwen_mmproj, qwen_skill, qwen_think, seed,
                 [v for v in qi_images.values() if v is not None],
@@ -1492,7 +1653,8 @@ class ZoeyMiniMaxH3AllInOne:
             streamed_decode=streamed_decode,
             face_refine=face_refine, face_refine_detector=face_refine_detector,
             face_refine_canvas=face_refine_canvas, face_refine_denoise=face_refine_denoise,
-            char_swap=char_swap, **refs)
+            char_swap=char_swap, char_swap_fps=char_swap_fps,
+            char_swap_max_sec=char_swap_max_sec, **refs)
 
         # 分段长视频：第1段已生成；2..N 段末帧续接后按序拼接，输出一条完整视频
         if n <= 1:
@@ -1524,7 +1686,8 @@ class ZoeyMiniMaxH3AllInOne:
                 streamed_decode=streamed_decode,
                 face_refine=face_refine, face_refine_detector=face_refine_detector,
                 face_refine_canvas=face_refine_canvas, face_refine_denoise=face_refine_denoise,
-                char_swap=char_swap, **seg_refs)
+                char_swap=char_swap, char_swap_fps=char_swap_fps,
+                char_swap_max_sec=char_swap_max_sec, **seg_refs)
             fr, au = r[7], r[8]
             seg_frames.append(fr)
             if au is not None:
@@ -1551,7 +1714,8 @@ class ZoeyMiniMaxH3AllInOne:
                  composed_prompt=None, width_override=None, height_override=None,
                  streamed_decode=True, face_refine=False,
                  face_refine_detector="face_yolov8n.pt", face_refine_canvas=768,
-                 face_refine_denoise=0.35, char_swap=False, **refs):
+                 face_refine_denoise=0.35, char_swap=False, char_swap_fps=30,
+                 char_swap_max_sec=10.0, **refs):
         # 用已加载的 model/clip/vae 做单段生成（不重复加载）：process 与长视频节点都调这里
         ref_images = {}
         for i in range(_IMAGE_SLOTS):
@@ -1578,7 +1742,8 @@ class ZoeyMiniMaxH3AllInOne:
         if char_swap:
             swap_line, length_override, cs_img, cs_vid, cs_aud = _apply_char_swap(
                 ref_images, ref_videos, ref_video_audios,
-                refs.get("cs_video"), refs.get("cs_image"), refs.get("cs_audio"))
+                refs.get("cs_video"), refs.get("cs_image"), refs.get("cs_audio"),
+                src_fps=char_swap_fps, max_seconds=char_swap_max_sec)
 
         port_img = sum(1 for i in range(_IMAGE_SLOTS) if refs.get(f"ref_image_{i}") is not None)
         port_vid = sum(1 for i in range(_VIDEO_SLOTS) if refs.get(f"ref_video_{i}") is not None)
@@ -1641,9 +1806,10 @@ class ZoeyMiniMaxH3AllInOne:
         _cw, _ch = _compute_canvas(ref_images, resolution, aspect)
         width = width_override or _cw
         height = height_override or _ch
-        # 角色替换（视频编辑）固定 480p 上限：更高分辨率在 24G 上必爆显存
+        # 角色替换走 SelfLift 分块采样后，显存靠 0.5x 低分 + 分块兜底，480p 上限不需要了；
+        # 只留 1MP 面积护栏（超过才缩），用户在 Resolution Selector 选的分辨率原样生效。
         if char_swap:
-            max_area = 864 * 480
+            max_area = 768 * 1344
             area = width * height
             if area > max_area:
                 _s = math.sqrt(max_area / area)
@@ -1678,6 +1844,28 @@ class ZoeyMiniMaxH3AllInOne:
             "sampler_name": sampler_name, "scheduler": scheduler,
             "seed": int(seed),
         }, ensure_ascii=False)
+
+        # 角色替换：走 SelfLift 半分辨率采样 + latent 分块放大（原生替换人物工作流同款）。
+        # 整段 175 帧 × 480p 一次性稠密采样在 24G 上必爆，这里优先于两段/单段路径。
+        # 必须放在 SageAttention 之前：sage 的 attention override 会让 SelfLift 放弃流式分块。
+        if char_swap:
+            if sage_attention:
+                print("[Zoey H3] 角色替换走 SelfLift 省显存路径：忽略 SageAttention（与分块注意力冲突）")
+            if negative is None:
+                negative = clip.encode_from_tokens_scheduled(clip.tokenize(""))
+            if last_steps > 0 and last_lora_name != _NONE:
+                print("[Zoey H3] 角色替换走 SelfLift 省显存路径：忽略「最后N步LoRA」"
+                      "（两段采样与分块放大不兼容）")
+            out_latent = _sample_charswap_selflift(
+                model, cond, negative, vae, latent, seed, steps, cfg)
+            frames, audio = _decode_av_output(
+                vae, audio_vae, out_latent["samples"], streamed=bool(streamed_decode))
+            if face_refine:
+                frames = _refine_frames(
+                    model, clip, vae, frames, ref_images, face_refine_detector,
+                    face_refine_canvas, face_refine_denoise, steps, cfg,
+                    sampler_name, scheduler, seed, negative, bool(streamed_decode), cond=cond)
+            return (model, vae, audio_vae, clip, cond, out_latent, prompt_text, frames, audio, settings)
 
         # 集成 SageAttention：在模型克隆上启用，随 CONDITIONING/LATENT 一并返回
         if sage_attention:
