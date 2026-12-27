@@ -29,6 +29,9 @@ except Exception:
     attention_sage = None
     _SAGE_AVAILABLE = False
 
+from .zoey_sageattention_patch import ensure_sageattention_int64
+ensure_sageattention_int64()
+
 
 def _apply_sage_attention(model):
     """在模型克隆上启用 SageAttention（仅影响该克隆，不改全局 optimized_attention）。
